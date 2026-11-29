@@ -29,7 +29,11 @@ log = "0.4"
 parking_lot = "0.12"
 smallvec = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `unbounded_depth`: only used by rf-core/src/snapshot.rs, whose
+# Snapshot::parse disables serde_json's recursion limit so the
+# flatten depth cap (64) is the real guard for deeply nested
+# snapshots. Additive feature, no version change.
+serde_json = { version = "1", features = ["unbounded_depth"] }
 toml = "0.9"
 crossbeam-channel = "0.5"
 futures = "0.3"
