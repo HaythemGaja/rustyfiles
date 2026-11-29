@@ -1,0 +1,48 @@
+name: Portable
+
+# Manual only: builds the Haythem branch and uploads a portable zip that
+# runs by double-click, no installer, no admin. No release, no tag, no merge.
+# Layout mirrors Velopack's portable zip so settings stay next to the exe:
+#   <root>\.portable (empty marker file)
+#   <root>\current\rustyfiles.exe, directlook.exe, rustyfiles-shellguard.exe,
+#                  rustyfiles_dialog.dll, LICENSE
+#   <root>\data\ is created on first run (settings, layouts, sessions).
+# Run: portable\current\rustyfiles.exe
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p rf-app -p rf-dialog -p rf-shellguard
+      - name: Collect portable folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory portable\current | Out-Null
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll, LICENSE portable\current
+          New-Item -ItemType File portable\.portable | Out-Null
+          @'
+          RustyFiles (Haythem fork, branch haythem/index-first) — portable, no install.
+          HOW TO RUN: double-click current\rustyfiles.exe
+          Keep all files together in this folder. Settings are kept in data\ next to it
+          (created on first run); nothing is written to Program Files and no admin is needed.
+          The exe is unsigned, so Windows SmartScreen may warn on first run:
+          click "More info", then "Run anyway".
+          '@ | Out-File -Encoding utf8 portable\README-PORTABLE.txt
+          Get-ChildItem -Recurse portable | Select-Object FullName, Length
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path portable\* -DestinationPath rustyfiles-haythem-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-haythem-portable
+          path: rustyfiles-haythem-portable.zip
+          if-no-files-found: error
