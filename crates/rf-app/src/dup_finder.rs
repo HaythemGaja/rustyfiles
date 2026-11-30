@@ -149,20 +149,80 @@ impl DupFinder {
                 return;
             }
             let _ = cx.update(|cx| crate::status_center::delete(cx, paths.clone(), false));
-            let _ = this.update(cx, |d, cx| {
-                d.deleting = false;
-                // The deleted files leave their groups; empty groups leave the list.
-                if let State::Done { groups, .. } = &mut d.state {
-                    let gone: HashSet<&PathBuf> = paths.iter().collect();
-                    for g in groups.iter_mut() {
-                        g.files.retain(|f| !gone.contains(f));
-                    }
-                    groups.retain(|g| g.files.len() > 1);
+            let _ = this.update(cx, |d, cx| d.finish_delete(&paths, n, cx));
+        })
+        .detach();
+    }
+
+    /// After a confirmed delete: the deleted files leave their groups,
+    /// empty groups leave the list, and the result line says what went
+    /// to the Recycle Bin.
+    fn finish_delete(&mut self, paths: &[PathBuf], n: usize, cx: &mut Context<Self>) {
+        self.deleting = false;
+        if let State::Done { groups, .. } = &mut self.state {
+            let gone: HashSet<&PathBuf> = paths.iter().collect();
+            for g in groups.iter_mut() {
+                g.files.retain(|f| !gone.contains(f));
+            }
+            groups.retain(|g| g.files.len() > 1);
+        }
+        self.result = Some(format!("{} {}", crate::i18n::items(n), t!("silindi (geri dönüşüm kutusunda)")));
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// "Keep newest, delete the rest": in every group the copy with the
+    /// newest modification time stays, the rest go to the Recycle Bin —
+    /// after a confirm that lists what will be deleted (first 10 + count).
+    fn delete_keep_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
+        let groups = match &self.state {
+            State::Done { groups, .. } => groups.clone(),
+            _ => return,
+        };
+        let mtime = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let mut victims: Vec<PathBuf> = Vec::new();
+        for g in &groups {
+            if g.files.len() < 2 {
+                continue;
+            }
+            // Newest wins; on a tie the later-listed copy wins (the
+            // groups' files are sorted by path, so this is stable).
+            let newest = g.files.iter().max_by_key(|p| mtime(p)).unwrap();
+            for f in &g.files {
+                if f != newest {
+                    victims.push(f.clone());
                 }
-                d.result = Some(format!("{} {}", crate::i18n::items(n), t!("silindi (geri dönüşüm kutusunda)")));
-                d.rebuild_rows();
-                cx.notify();
-            });
+            }
+        }
+        if victims.is_empty() {
+            return;
+        }
+        let mut msg = format!("{} {}", crate::i18n::items(victims.len()), t!("geri dönüşüm kutusuna taşınacak."));
+        msg.push_str("\n\n");
+        for v in victims.iter().take(10) {
+            msg.push_str(&format!("• {}\n", v.display()));
+        }
+        if victims.len() > 10 {
+            msg.push_str(&format!("… +{} {}", victims.len() - 10, t!("öğe daha")));
+        }
+        let ask = crate::prompt::ask(t!("Yalnızca en yeni kopya kalsın mı?"), msg, window, cx);
+        self.deleting = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let yes = ask.await.unwrap_or(false);
+            if !yes {
+                let _ = this.update(cx, |d, cx| {
+                    d.deleting = false;
+                    cx.notify();
+                });
+                return;
+            }
+            let n = victims.len();
+            let _ = cx.update(|cx| crate::status_center::delete(cx, victims.clone(), false));
+            let _ = this.update(cx, |d, cx| d.finish_delete(&victims, n, cx));
         })
         .detach();
     }
@@ -314,6 +374,7 @@ impl Render for DupFinder {
             .into_any_element()
         };
 
+        let can_keep_newest = matches!(&self.state, State::Done { groups, .. } if groups.iter().any(|g| g.files.len() > 1));
         let footer = h_flex()
             .px_4()
             .py_3()
@@ -326,6 +387,10 @@ impl Render for DupFinder {
             .child(
                 button("df-delete", t!("Seçilenleri sil"), true, !self.checked.is_empty() && !self.deleting, &p)
                     .on_click(cx.listener(|this, _, window, cx| this.delete_checked(window, cx))),
+            )
+            .child(
+                button("df-keep-newest", t!("En yenisini tut, gerisini sil"), false, can_keep_newest && !self.deleting, &p)
+                    .on_click(cx.listener(|this, _, window, cx| this.delete_keep_newest(window, cx))),
             );
 
         v_flex()
