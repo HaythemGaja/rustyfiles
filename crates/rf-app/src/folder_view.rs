@@ -6021,6 +6021,7 @@ impl FolderView {
             .child(width_probe)
             .children(header)
             .children(self.snapshot_banner(p, cx))
+            .children(self.snapshot_changes_banner(p, cx))
             .child(
                 div()
                     .id("rows-bg")

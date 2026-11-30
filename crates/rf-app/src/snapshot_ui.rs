@@ -488,3 +488,111 @@ pub(crate) fn schedule_daily_updates(cx: &mut gpui::App) {
     })
     .detach();
 }
+
+impl FolderView {
+    /// The "N changed since yesterday" strip above a real folder whose
+    /// remembered snapshot the daily updater refreshed with changes
+    /// (added / removed / changed, from the link's stored counts).
+    /// Quiet: no popup, just this strip on the folder itself, plus the
+    /// Status Center note the updater already left. `None` when the
+    /// folder has no remembered snapshot or no recorded changes.
+    pub(crate) fn snapshot_changes_banner(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Location::Path(dir) = self.location().clone() else { return None };
+        let link = linked_snapshot(&dir, cx)?;
+        let n = link.last_total();
+        if n == 0 {
+            return None;
+        }
+        let text = format!(
+            "{}: {} — {} {}, {} {}, {} {}",
+            t!("Son anlık görüntü güncellemesinden beri"),
+            n,
+            link.last_added,
+            t!("eklendi"),
+            link.last_removed,
+            t!("silindi"),
+            link.last_changed,
+            t!("değişti")
+        );
+        let btn = |id: &'static str, label: &'static str, icon: L, f: fn(&mut FolderView, &mut Context<FolderView>)| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Icon::new(icon).size(px(13.)).text_color(p.text_secondary))
+                        .child(div().text_xs().text_color(p.text).child(label)),
+                )
+        };
+        Some(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .bg(p.tile_bg)
+                .border_b_1()
+                .border_color(p.border)
+                .child(Icon::new(L::Camera).size(px(14.)).text_color(p.text_secondary))
+                .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(text))
+                .child(btn("snap-changes-view", t!("Değişiklikleri gör…"), L::GitCompareArrows, FolderView::show_snapshot_changes))
+                .child(btn("snap-changes-dismiss", t!("Kapat"), L::X, FolderView::dismiss_snapshot_changes))
+                .into_any_element(),
+        )
+    }
+
+    /// The banner's "Kapat": forget the recorded change counts for this
+    /// folder (the snapshot itself stays remembered).
+    pub(crate) fn dismiss_snapshot_changes(&mut self, cx: &mut Context<Self>) {
+        let Location::Path(dir) = self.location().clone() else { return };
+        crate::settings::update(cx, |s| {
+            if let Some(l) = s.snapshot_links.iter_mut().find(|l| same_folder(&l.folder, &dir)) {
+                l.last_added = 0;
+                l.last_removed = 0;
+                l.last_changed = 0;
+            }
+        });
+    }
+
+    /// The banner's "Değişiklikleri gör…": rescan the folder now (no
+    /// write) and open the diff view against the stored snapshot, so
+    /// the note's counts can be inspected file by file. When nothing
+    /// differs any more (the counts were stale), the Status Center says so.
+    pub(crate) fn show_snapshot_changes(&mut self, cx: &mut Context<Self>) {
+        let Location::Path(dir) = self.location().clone() else { return };
+        let Some(link) = linked_snapshot(&dir, cx) else { return };
+        let me = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let computed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&link.file).map_err(|e| e.to_string())?;
+                    let old_snap = rf_core::snapshot::Snapshot::parse(&text).map_err(|e| e.to_string())?;
+                    let old = rf_core::snapshot::SnapshotProvider::from_snapshot(&old_snap, Some(&link.folder));
+                    let (fresh, _) = rf_core::snapshot::refresh_snapshot(&old_snap, &link.folder, &|_, _| {}, &|| false).map_err(|e| e.to_string())?;
+                    let new = rf_core::snapshot::SnapshotProvider::from_snapshot(&fresh, Some(&link.folder));
+                    let diff = rf_core::snapshot::diff(&old, &new);
+                    Ok::<_, String>((old.name.clone(), diff))
+                })
+                .await;
+            let Ok((old_name, diff)) = computed else { return };
+            let _ = me.update(cx, |_, cx| {
+                if diff.is_empty() {
+                    crate::status_center::start(cx, t!("Anlık görüntü ile klasör arasında fark yok").to_string(), move |_| Ok(true));
+                    return;
+                }
+                cx.emit(FolderEvent::ShowSnapshotDiff { old_name, new_name: t!("Şimdiki durum").to_string(), diff });
+            });
+        })
+        .detach();
+    }
+}
