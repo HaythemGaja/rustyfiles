@@ -128,7 +128,7 @@ impl BatchOps {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Option<PathBuf>>(1);
         let title = t!("Hedef klasörü seçin").to_string();
         rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder).ok().flatten());
+            let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
         });
         cx.spawn(async move |this, cx| {
             let picked = cx.background_executor().spawn(async move { rx.recv().ok().flatten() }).await;

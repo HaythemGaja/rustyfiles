@@ -8,12 +8,10 @@
 //! operations (see `selection_has_snapshot`), and a detached entry's virtual
 //! path never reaches a file-system operation.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::Location;
 
@@ -35,7 +33,7 @@ pub(crate) fn import_snapshot(view: &mut FolderView, cx: &mut Context<FolderView
         ));
     });
     let me = cx.entity().downgrade();
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_, cx| {
         let Ok(Some(path)) = receive.await else { return };
         let parsed = cx
             .background_executor()
@@ -103,7 +101,7 @@ impl FolderView {
             let _ = send.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Folder));
         });
         let me = cx.entity().downgrade();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_, cx| {
             let Ok(Some(root)) = receive.await else { return };
             let _ = me.update(cx, |v, cx| {
                 let dir = root.clone();
@@ -136,7 +134,7 @@ impl FolderView {
             ));
         });
         let me = cx.entity().downgrade();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_, cx| {
             let Ok(Some(path)) = receive.await else { return };
             let root2 = root.clone();
             let computed = cx
@@ -177,9 +175,9 @@ impl FolderView {
             None => text,
         };
         let _ = name;
-        let btn = |label: &'static str, icon: L, f: fn(&mut FolderView, &mut Context<FolderView>)| {
+        let btn = |id: &'static str, label: &'static str, icon: L, f: fn(&mut FolderView, &mut Context<FolderView>)| {
             div()
-                .id(("snap-btn", label))
+                .id(id)
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
@@ -211,8 +209,8 @@ impl FolderView {
                 .border_color(p.border)
                 .child(Icon::new(L::Camera).size(px(14.)).text_color(p.text_secondary))
                 .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(text))
-                .child(btn(map_label, map_icon, map_fn))
-                .child(btn(t!("Karşılaştır…"), L::GitCompareArrows, FolderView::compare_snapshot))
+                .child(btn("snap-map", map_label, map_icon, map_fn))
+                .child(btn("snap-compare", t!("Karşılaştır…"), L::GitCompareArrows, FolderView::compare_snapshot))
                 .into_any_element(),
         )
     }

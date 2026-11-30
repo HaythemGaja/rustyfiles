@@ -2522,7 +2522,10 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) => {}
+                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::Snapshot(..) => {}
+                // (a soft reload never runs for a snapshot — its location has no path — so a Snapshot
+                // message cannot arrive here; the arm only satisfies exhaustiveness. The real load
+                // path goes through apply(), which extends the entries.)
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
