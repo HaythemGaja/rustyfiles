@@ -62,6 +62,7 @@ pub mod shell;
 mod snip;
 mod snapshot_ui;
 mod snapshot_diff;
+mod snapshot_search;
 mod dup_finder;
 mod batch_ops;
 mod shell_view;

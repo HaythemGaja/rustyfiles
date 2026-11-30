@@ -194,6 +194,7 @@ pub struct Workspace {
     dup_finder: Option<Entity<crate::dup_finder::DupFinder>>,
     batch_ops: Option<Entity<crate::batch_ops::BatchOps>>,
     snap_diff: Option<Entity<crate::snapshot_diff::SnapshotDiffView>>,
+    snap_search: Option<Entity<crate::snapshot_search::SnapshotSearch>>,
     /// Last window title / session snapshot we pushed (avoid redundant work every frame).
     last_title: String,
     /// Tab strip scrolling (many tabs): keeps the active tab in view.
@@ -230,6 +231,7 @@ pub struct Workspace {
     _dup_sub: Option<Subscription>,
     _batch_sub: Option<Subscription>,
     _diff_sub: Option<Subscription>,
+    _snap_search_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -1048,6 +1050,7 @@ impl Workspace {
             dup_finder: None,
             batch_ops: None,
             snap_diff: None,
+            snap_search: None,
             last_title: String::new(),
             tab_scroll: ScrollHandle::new(),
             sidebar_scroll_hovered: false,
@@ -1070,6 +1073,7 @@ impl Workspace {
             _dup_sub: None,
             _batch_sub: None,
             _diff_sub: None,
+            _snap_search_sub: None,
             _palette_sub: None,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
@@ -1366,6 +1370,7 @@ impl Workspace {
             }
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
             FolderEvent::FindDuplicates(root) => this.open_dup_finder(root.clone(), window, cx),
+            FolderEvent::SearchSnapshots => this.open_snapshot_search(window, cx),
             FolderEvent::BatchOps(paths) => this.open_batch_ops(paths.clone(), window, cx),
             FolderEvent::ShowSnapshotDiff { old_name, new_name, diff } => {
                 this.open_snapshot_diff(old_name.clone(), new_name.clone(), diff.clone(), window, cx)
@@ -1914,6 +1919,29 @@ impl Workspace {
             }
         }));
         self.dup_finder = Some(df);
+        cx.notify();
+    }
+
+    fn open_snapshot_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::snapshot_search::{SnapshotSearch, SnapshotSearchEvent};
+        let links = cx.global::<crate::settings::Settings>().snapshot_links.clone();
+        let ss = cx.new(|cx| SnapshotSearch::new(links, window, cx));
+        self._snap_search_sub = Some(cx.subscribe_in(&ss, window, |this, _, ev: &SnapshotSearchEvent, window, cx| match ev {
+            SnapshotSearchEvent::Close => {
+                this.snap_search = None;
+                this._snap_search_sub = None;
+                this.focus_active(window, cx);
+                cx.notify();
+            }
+            SnapshotSearchEvent::OpenSnapshot { file, root } => {
+                let (file, root) = (file.clone(), root.clone());
+                this.snap_search = None;
+                this._snap_search_sub = None;
+                this.with_tab(cx, move |v, cx| crate::snapshot_ui::open_snapshot_file(v, file, root, cx));
+                cx.notify();
+            }
+        }));
+        self.snap_search = Some(ss);
         cx.notify();
     }
 
@@ -6080,7 +6108,7 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && room_for_preview && self.active_tab().read(cx).location().path().is_some();
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || self.dup_finder.is_some() || self.batch_ops.is_some() || self.snap_diff.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
+        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || self.dup_finder.is_some() || self.batch_ops.is_some() || self.snap_diff.is_some() || self.snap_search.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
@@ -6496,6 +6524,19 @@ impl Render for Workspace {
                     .bg(hsla(0., 0., 0., 0.3))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(df)
+            }))
+            .children(self.snap_search.clone().map(|ss| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(ss)
             }))
             .children(self.batch_ops.clone().map(|bo| {
                 div()

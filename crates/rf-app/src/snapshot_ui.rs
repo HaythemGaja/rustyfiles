@@ -287,7 +287,7 @@ pub(crate) fn linked_snapshot(folder: &std::path::Path, cx: &gpui::App) -> Optio
 
 /// Read + parse a snapshot file off the UI thread, then browse it
 /// (linked to `root` when given, detached otherwise).
-fn open_snapshot_file(view: &mut FolderView, file: std::path::PathBuf, root: Option<std::path::PathBuf>, cx: &mut Context<FolderView>) {
+pub(crate) fn open_snapshot_file(view: &mut FolderView, file: std::path::PathBuf, root: Option<std::path::PathBuf>, cx: &mut Context<FolderView>) {
     let me = cx.entity().downgrade();
     cx.spawn(async move |_, cx| {
         let parsed = cx

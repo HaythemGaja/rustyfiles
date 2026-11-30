@@ -347,6 +347,8 @@ pub enum FolderEvent {
     NeedPassword(PathBuf, bool),
     /// Snapshot compare: show what changed between two snapshots of one folder.
     ShowSnapshotDiff { old_name: String, new_name: String, diff: rf_core::snapshot::SnapshotDiff },
+    /// Search every remembered snapshot for a file (deleted or not).
+    SearchSnapshots,
     /// Duplicate finder: scan this folder (recursive) for identical files.
     FindDuplicates(PathBuf),
     /// Batch operations on the selection: copy / move / delete / ZIP with preview.

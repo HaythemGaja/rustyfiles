@@ -624,6 +624,9 @@ impl FolderView {
         v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         // An HTML-explorer snapshot, browsed as a read-only virtual folder (detached by default).
         v.push(Item::action(t!("Anlık görüntü aç…"), icon(L::Camera), act(me, |v, _, cx| crate::snapshot_ui::import_snapshot(v, cx))));
+        v.push(Item::action(t!("Tüm anlık görüntülerde ara…"), icon(L::Search), act(me, |_, _, cx| {
+            cx.emit(FolderEvent::SearchSnapshots);
+        })));
         if cx.global::<crate::settings::Settings>().menu.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, !self.selected.is_empty())));
         }
