@@ -12,7 +12,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::Error; // for `Error::custom` in `Snapshot::parse`
 
 use crate::entry::{Entry, EntryKind, attrs};
 
@@ -282,6 +281,7 @@ fn sanitize_relative(full_path: &str, root_name: &str) -> PathBuf {
 /// before any destructive op. A `Real`/`Virtual` enum is the fuller
 /// fix, for when the rf-win hook lands — this keeps the flag and the
 /// virtual check attached to the entry until then.
+#[derive(Debug)]
 pub struct SnapshotEntry {
     path: PathBuf,
     pub entry: Entry,
@@ -707,6 +707,7 @@ mod tests {
 ///   unwired (see module docs in the draft): `list()` below is the
 ///   shape that hook will consume. Detached (`snapshot://`) paths
 ///   must NEVER be passed to fs operations.
+#[derive(Debug)]
 pub struct SnapshotProvider {
     pub name: String,
     entries: Vec<SnapshotEntry>,
