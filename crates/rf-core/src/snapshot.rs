@@ -477,6 +477,42 @@ mod tests {
         assert_eq!(t[1].path(), droot.join("y.txt"));
     }
 
+    /// Searching a loaded snapshot for `006c23` must find every entry
+    /// whose name OR full relative path contains it — the digits may
+    /// live in a file name, in the middle of a name, in a FOLDER name,
+    /// or in another case — and must not match near-misses. The search
+    /// is over the snapshot tree only: nothing here touches the disk.
+    #[test]
+    fn search_matches_name_or_relative_path() {
+        const HITS: &str = r#"{"name":"Docs","isSnapshot":true,"fullPath":"Docs","children":[
+            {"name":"006c23-report.pdf","type":"file","size":"1 KB","date":"","fullPath":"Docs\\006c23-report.pdf"},
+            {"name":"file-006c23.txt","type":"file","size":"1 KB","date":"","fullPath":"Docs\\file-006c23.txt"},
+            {"name":"006c23","type":"folder","size":"","date":"","fullPath":"Docs\\006c23","children":[
+                {"name":"inside.txt","type":"file","size":"1 KB","date":"","fullPath":"Docs\\006c23\\inside.txt"}]},
+            {"name":"006C23-UPPER.TXT","type":"file","size":"1 KB","date":"","fullPath":"Docs\\006C23-UPPER.TXT"},
+            {"name":"006c24.txt","type":"file","size":"1 KB","date":"","fullPath":"Docs\\006c24.txt"},
+            {"name":"006c2.txt","type":"file","size":"1 KB","date":"","fullPath":"Docs\\006c2.txt"},
+            {"name":"other","type":"folder","size":"","date":"","fullPath":"Docs\\other","children":[
+                {"name":"plain.txt","type":"file","size":"1 KB","date":"","fullPath":"Docs\\other\\plain.txt"}]}]}"#;
+        let root = Path::new(r"C:\Users\haythem\Docs");
+        let prov = SnapshotProvider::from_json(HITS, Some(root)).unwrap();
+        let names: Vec<&str> = prov.search("006c23").iter().map(|e| e.entry.name.as_ref()).collect();
+        // Document order: the two files, the folder, the file inside it
+        // (hit by its relative path), and the upper-case file.
+        assert_eq!(names, ["006c23-report.pdf", "file-006c23.txt", "006c23", "inside.txt", "006C23-UPPER.TXT"]);
+        // Near-misses never match: a different digit, or a shorter prefix.
+        assert!(prov.search("006c24").iter().all(|e| e.entry.name.as_ref() == "006c24.txt"));
+        assert_eq!(prov.search("006c24").len(), 1);
+        assert!(prov.search("006c23").iter().all(|e| e.entry.name.as_ref() != "006c2.txt"));
+        // Scoped to a subfolder: the same query under `other` finds nothing.
+        let other = root.join("other");
+        assert!(prov.search_under("006c23", &other).is_empty());
+        // …and under the `006c23` folder it finds only what is inside it.
+        let folder = root.join("006c23");
+        let scoped: Vec<&str> = prov.search_under("006c23", &folder).iter().map(|e| e.entry.name.as_ref()).collect();
+        assert_eq!(scoped, ["inside.txt"]);
+    }
+
     #[test]
     fn detached_mode_uses_virtual_prefix() {
         let snap = Snapshot::parse(SAMPLE).unwrap();
@@ -748,6 +784,12 @@ impl SnapshotProvider {
 
     /// Name search over the whole snapshot tree, in flatten order.
     /// Empty query matches everything; `*`/`?` = glob, otherwise substring.
+    /// A hit is an entry whose NAME or full RELATIVE PATH contains the
+    /// query: a file called `report.pdf` inside a folder called
+    /// `006c23` is a hit for `006c23`, and so is a file actually named
+    /// `006c23.txt`. (Name-only matching used to miss the folder case:
+    /// searching a loaded snapshot for `006c23` returned nothing when
+    /// the digits lived in a folder name, not a file name.)
     /// `ext:` words are routed through `namefilter`, exactly like the
     /// live search (`Filter::accepts` in `entry.rs`): the module doc
     /// there states the open-folder filter, the subfolder search and
@@ -755,9 +797,21 @@ impl SnapshotProvider {
     /// not be the one that breaks it — `search("ext:pdf")` used to be
     /// a literal substring and return zero hits.
     pub fn search(&self, query: &str) -> Vec<&SnapshotEntry> {
+        self.search_under(query, &self.root.clone())
+    }
+
+    /// Like [`Self::search`], but only under one virtual directory
+    /// (the folder the search started in): the deep search of a
+    /// snapshot subfolder stays in that subfolder, as the live search
+    /// stays under its root folder. `dir` is the provider root for a
+    /// whole-tree search.
+    pub fn search_under(&self, query: &str, dir: &Path) -> Vec<&SnapshotEntry> {
+        // The folder itself is never a hit for a search started inside
+        // it: results are its contents, recursively.
+        let under = |e: &&SnapshotEntry| e.path() != dir && e.path().starts_with(dir);
         let q = query.trim();
         if q.is_empty() {
-            return self.entries.iter().collect();
+            return self.entries.iter().filter(under).collect();
         }
         if crate::namefilter::has_ext_word(q) {
             let f = crate::namefilter::parse(q);
@@ -765,13 +819,16 @@ impl SnapshotProvider {
             return self
                 .entries
                 .iter()
-                .filter(|e| f.ext_ok(&e.entry.name) && Self::name_matches(name_part, &e.entry.name))
+                .filter(|e| under(e) && f.ext_ok(&e.entry.name) && self.matches(name_part, e))
                 .collect();
         }
-        self.entries
-            .iter()
-            .filter(|e| Self::name_matches(q, &e.entry.name))
-            .collect()
+        self.entries.iter().filter(|e| under(e) && self.matches(q, e)).collect()
+    }
+
+    /// One entry against a query word: its bare name, or its full
+    /// relative path inside the snapshot.
+    fn matches(&self, query: &str, e: &SnapshotEntry) -> bool {
+        Self::name_matches(query, &e.entry.name) || Self::name_matches(query, &self.relative_key(e.path()))
     }
 
     fn name_matches(query: &str, name: &str) -> bool {
@@ -1530,6 +1587,30 @@ mod create_tests {
         assert!(is_due(0, DAY_MS));
         assert!(!is_due(1000, 1000 + DAY_MS - 1));
         assert!(is_due(1000, 1000 + DAY_MS));
+    }
+
+    /// The folder <-> snapshot link is what makes a loaded snapshot
+    /// survive a restart (it lives in `settings.toml`): a link written
+    /// today must read back with every field intact, including the
+    /// change counts and a link written by an older build that had no
+    /// count fields at all (they default to zero).
+    #[test]
+    fn snapshot_link_round_trips() {
+        let link = SnapshotLink {
+            folder: PathBuf::from(r"C:\Users\haythem\Docs"),
+            file: PathBuf::from(r"C:\snaps\Snapshot_Docs_2026-11-30_10-00.json"),
+            updated_ms: 1_764_000_000_000,
+            last_added: 3,
+            last_removed: 1,
+            last_changed: 2,
+        };
+        let json = serde_json::to_string(&link).unwrap();
+        let back: SnapshotLink = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, link);
+        assert_eq!(back.last_total(), 6);
+        let old = r#"{"folder":"C:\\Users\\haythem\\Docs","file":"C:\\snaps\\s.json","updated_ms":1000}"#;
+        let back: SnapshotLink = serde_json::from_str(old).unwrap();
+        assert_eq!(back.last_total(), 0);
     }
 }
 

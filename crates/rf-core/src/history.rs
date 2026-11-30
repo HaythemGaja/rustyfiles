@@ -25,6 +25,12 @@ pub enum Location {
     /// the real folder it was mapped onto (`None` = detached / offline: entries are virtual
     /// `snapshot://<name>/…` paths and read-only), `dir` the virtual folder being shown.
     Snapshot { name: String, file: PathBuf, root: Option<PathBuf>, dir: PathBuf },
+    /// Searching inside a loaded snapshot: the same snapshot, `dir` the
+    /// virtual folder the search started in, `query` what was typed.
+    /// The results are snapshot entries, never the live disk — a search
+    /// from a snapshot used to fall through to `Location::Search` with
+    /// an empty root, which searched every indexed drive instead.
+    SnapshotSearch { name: String, file: PathBuf, root: Option<PathBuf>, dir: PathBuf, query: String },
     /// Gallery: the pictures and videos under a folder, in one view.
     Gallery(PathBuf),
 }
@@ -87,6 +93,13 @@ impl Location {
                 root: root.map(|r| clean_path(&r)),
                 dir: clean_path(&dir),
             },
+            Location::SnapshotSearch { name, file, root, dir, query } => Location::SnapshotSearch {
+                name,
+                file: clean_path(&file),
+                root: root.map(|r| clean_path(&r)),
+                dir: clean_path(&dir),
+                query,
+            },
             other => other,
         }
     }
@@ -99,7 +112,7 @@ impl Location {
             Location::Gallery(p) => Some(p),
             // a snapshot is virtual (detached) or historical (mapped): its dir must never be
             // handed to a file-system operation as if it were a live folder
-            Location::Snapshot { .. } => None,
+            Location::Snapshot { .. } | Location::SnapshotSearch { .. } => None,
             _ => None,
         }
     }
@@ -131,6 +144,14 @@ impl Location {
                     dir: par.to_path_buf(),
                 })
             }
+            // Up from a snapshot search goes back to the snapshot folder
+            // the search started in.
+            Location::SnapshotSearch { name, file, root, dir, .. } => Some(Location::Snapshot {
+                name: name.clone(),
+                file: file.clone(),
+                root: root.clone(),
+                dir: dir.clone(),
+            }),
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads => {
@@ -155,6 +176,7 @@ impl Location {
             Location::Downloads => "HyperDownload".into(),
             Location::Path(p) => display_name(p),
             Location::Snapshot { name, .. } => format!("Anlık görüntü: {name}"),
+            Location::SnapshotSearch { query, .. } => format!("Anlık görüntüde ara: {query}"),
             Location::Gallery(p) => format!("Galeri — {}", display_name(p)),
         }
     }
@@ -293,6 +315,14 @@ impl History {
         }
         self.forward.clear();
     }
+    /// Swaps the current entry for another one without touching the
+    /// back/forward stacks: the folder a remembered snapshot redirects
+    /// to (a plain `Path` visit becomes its snapshot view) must not
+    /// leave a dead `Path` step behind it, or Back would land on the
+    /// plain folder and redirect straight back to the snapshot.
+    pub fn replace_current(&mut self, to: Location) {
+        self.current = to.cleaned();
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -417,6 +447,26 @@ mod tests {
         assert!(h.can_forward());
         h.navigate(Location::Path("D:\\".into()));
         assert!(!h.can_forward());
+        assert_eq!(h.back(), Some(&Location::Path("C:\\".into())));
+        assert_eq!(h.back(), Some(&Location::Home));
+        assert_eq!(h.back(), None);
+    }
+
+    /// The snapshot redirect swaps the current entry in place: Back
+    /// from the snapshot must go to the folder before it, not to a
+    /// dead plain-`Path` step that would redirect straight back.
+    #[test]
+    fn replace_current_keeps_back_history() {
+        let mut h = History::new(Location::Home);
+        h.navigate(Location::Path("C:\\".into()));
+        h.navigate(Location::Path("C:\\Users\\Docs".into()));
+        h.replace_current(Location::Snapshot {
+            name: "Docs".into(),
+            file: PathBuf::from(r"C:\snaps\Snapshot_Docs.json"),
+            root: Some(PathBuf::from(r"C:\Users\Docs")),
+            dir: PathBuf::from(r"C:\Users\Docs"),
+        });
+        assert!(matches!(h.current(), Location::Snapshot { .. }));
         assert_eq!(h.back(), Some(&Location::Path("C:\\".into())));
         assert_eq!(h.back(), Some(&Location::Home));
         assert_eq!(h.back(), None);
