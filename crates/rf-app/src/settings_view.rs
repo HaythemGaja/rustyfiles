@@ -2650,6 +2650,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     v.push(card(
         p,
+        L::Camera,
+        t!("Anlık görüntüler her gün güncellensin"),
+        Some(t!("Bağlı anlık görüntüler günde en fazla bir kez arka planda yenilenir; başarısız olursa eski dosya korunur.")),
+        sw("snapshot-daily-update", p, s.snapshot_daily_update, |s, v| s.snapshot_daily_update = v),
+    ));
+    v.push(card(
+        p,
         L::HardDrive,
         t!("Boyut biçimi"),
         None,

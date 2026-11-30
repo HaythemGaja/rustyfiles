@@ -341,6 +341,11 @@ impl FolderView {
             v.push(Item::action(t!("Yinelenenleri bul…"), icon(L::Files), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::FindDuplicates(d.clone()))
             })));
+            // Snapshots: create one of this folder, or load the remembered one.
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Anlık görüntü oluştur…"), icon(L::Camera), act(me, move |v, _, cx| crate::snapshot_ui::create_snapshot(v, d.clone(), cx))));
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Anlık görüntüyü yükle"), icon(L::Camera), act(me, move |v, _, cx| crate::snapshot_ui::load_snapshot_for_folder(v, d.clone(), cx))));
         }
         if single_dir && mp.pin && !snapshot_sel {
             let d = target_dir.clone();

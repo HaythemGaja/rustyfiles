@@ -9,6 +9,7 @@
 //! path never reaches a file-system operation.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex};
@@ -53,6 +54,19 @@ pub(crate) fn import_snapshot(view: &mut FolderView, cx: &mut Context<FolderView
             return;
         };
         let _ = me.update(cx, |v, cx| {
+            // A remembered snapshot re-opens linked to its folder when
+            // that folder is still there (the create/load flows store
+            // the link in Settings); otherwise it stays detached.
+            let linked_root = cx
+                .global::<crate::settings::Settings>()
+                .snapshot_links
+                .iter()
+                .find(|l| l.file == path)
+                .and_then(|l| l.folder.is_dir().then(|| l.folder.clone()));
+            if let Some(root) = linked_root {
+                open_snapshot_file(v, path, Some(root), cx);
+                return;
+            }
             let name = provider.name.clone();
             let dir = provider.root_path();
             v.snapshot_cache = Some((path.clone(), None, Arc::new(provider)));
@@ -105,7 +119,17 @@ impl FolderView {
             let Ok(Some(root)) = receive.await else { return };
             let _ = me.update(cx, |v, cx| {
                 let dir = root.clone();
-                v.navigate(Location::Snapshot { name, file, root: Some(root), dir }, cx);
+                let file_c = file.clone();
+                v.navigate(Location::Snapshot { name, file, root: Some(root.clone()), dir }, cx);
+                // Remember the link, so "Load snapshot" on this folder
+                // re-opens this file linked, and the daily updater knows it.
+                let now = std::fs::metadata(&file_c)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                crate::settings::update(cx, |s| remember_link(&mut s.snapshot_links, root, file_c, now));
             });
         })
         .detach();
@@ -114,6 +138,10 @@ impl FolderView {
     /// The banner's "Bağlantıyı kaldır": back to detached (offline) browsing.
     pub(crate) fn unmap_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some((name, file, _, _)) = self.snapshot_info() else { return };
+        // Detached again: the folder link is forgotten too, so "Load
+        // snapshot" on the folder falls back to the picker.
+        let file_c = file.clone();
+        crate::settings::update(cx, |s| s.snapshot_links.retain(|l| l.file != file_c));
         let dir = rf_core::snapshot::virtual_root(&name);
         self.navigate(Location::Snapshot { name, file, root: None, dir }, cx);
     }
@@ -214,4 +242,249 @@ impl FolderView {
                 .into_any_element(),
         )
     }
+}
+
+/// Where created snapshots live: `<root>\data\snapshots\` for a portable
+/// copy (the same local storage as the settings — `portable.rs`, issue
+/// 71), else `%APPDATA%\rustyfiles\snapshots\`. Never `%APPDATA%` when
+/// portable.
+pub(crate) fn snapshots_dir() -> Option<std::path::PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("snapshots"))
+}
+
+/// Two folder paths naming the same folder (Windows paths are
+/// case-insensitive; trailing separators do not matter).
+pub(crate) fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn norm(p: &std::path::Path) -> String {
+        p.to_string_lossy().trim_end_matches(['\\', '/']).to_string()
+    }
+    norm(a).eq_ignore_ascii_case(&norm(b))
+}
+
+/// Remember (or refresh) a folder -> snapshot-file link in Settings.
+/// A folder has at most one remembered snapshot: creating a new one
+/// replaces the old link. A fresh link has no change counts.
+fn remember_link(links: &mut Vec<rf_core::snapshot::SnapshotLink>, folder: std::path::PathBuf, file: std::path::PathBuf, now_ms: i64) {
+    if let Some(l) = links.iter_mut().find(|l| same_folder(&l.folder, &folder)) {
+        l.file = file;
+        l.updated_ms = now_ms;
+        l.last_added = 0;
+        l.last_removed = 0;
+        l.last_changed = 0;
+    } else {
+        links.push(rf_core::snapshot::SnapshotLink { folder, file, updated_ms: now_ms, last_added: 0, last_removed: 0, last_changed: 0 });
+    }
+}
+
+/// The remembered snapshot for a folder, when the file is still there.
+pub(crate) fn linked_snapshot(folder: &std::path::Path, cx: &gpui::App) -> Option<rf_core::snapshot::SnapshotLink> {
+    cx.global::<crate::settings::Settings>()
+        .snapshot_links
+        .iter()
+        .find(|l| same_folder(&l.folder, folder) && l.file.is_file())
+        .cloned()
+}
+
+/// Read + parse a snapshot file off the UI thread, then browse it
+/// (linked to `root` when given, detached otherwise).
+fn open_snapshot_file(view: &mut FolderView, file: std::path::PathBuf, root: Option<std::path::PathBuf>, cx: &mut Context<FolderView>) {
+    let me = cx.entity().downgrade();
+    cx.spawn(async move |_, cx| {
+        let parsed = cx
+            .background_executor()
+            .spawn(async move {
+                let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+                let provider = rf_core::snapshot::SnapshotProvider::from_json(&text, root.as_deref()).map_err(|e| e.to_string())?;
+                Ok::<_, String>((file, root, provider))
+            })
+            .await;
+        match parsed {
+            Ok((file, root, provider)) => {
+                let _ = me.update(cx, |v, cx| {
+                    let name = provider.name.clone();
+                    let dir = provider.root_path();
+                    v.snapshot_cache = Some((file.clone(), root.clone(), Arc::new(provider)));
+                    v.navigate(Location::Snapshot { name, file, root, dir }, cx);
+                });
+            }
+            Err(why) => {
+                let _ = me.update(cx, |_, cx| {
+                    crate::status_center::start(cx, t!("Anlık görüntü açılamadı").to_string(), move |_| Err(anyhow::anyhow!(why)));
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Right-click a folder -> "Create snapshot…": walk the folder on a
+/// background thread (the Status Center shows progress; the UI never
+/// blocks), write `Snapshot_*.json` into the snapshots folder, and
+/// remember the folder -> file link so the daily updater and "Load
+/// snapshot" find it. A cancelled or failed build writes nothing.
+pub(crate) fn create_snapshot(view: &mut FolderView, folder: std::path::PathBuf, cx: &mut Context<FolderView>) {
+    let Some(dir) = snapshots_dir() else { return };
+    let _ = view;
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+    let title = format!("{}: {name}", t!("Anlık görüntü oluşturuluyor"));
+    let done: Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf, i64)>>> = Arc::new(std::sync::Mutex::new(None));
+    let done_w = done.clone();
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |tracker| {
+            let (snap, _stats) = rf_core::snapshot::build_snapshot(
+                &folder,
+                &|n, cur| (tracker.on_progress)(0, n as u32, Some(cur.to_string())),
+                &|| tracker.cancel.load(Ordering::Relaxed),
+            )
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let json = rf_core::snapshot::to_json(&snap).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let file = rf_core::snapshot::unique_snapshot_path(&dir, &rf_core::snapshot::snapshot_file_name(&snap.name));
+            rf_core::snapshot::write_snapshot_file(&file, &json).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let now = chrono::Utc::now().timestamp_millis();
+            *done_w.lock().unwrap() = Some((folder.clone(), file, now));
+            Ok(true)
+        },
+        Some(Box::new(move |ok, cx| {
+            if !ok {
+                return;
+            }
+            let Some((folder, file, now)) = done.lock().unwrap().take() else { return };
+            crate::settings::update(cx, |s| remember_link(&mut s.snapshot_links, folder, file, now));
+        })),
+    );
+}
+
+/// Right-click a folder -> "Load snapshot": the remembered snapshot
+/// for this folder opens linked to it (real paths, so files that are
+/// still there open); with no remembered snapshot, the Import picker
+/// is offered instead. Detached mode stays the fallback.
+pub(crate) fn load_snapshot_for_folder(view: &mut FolderView, folder: std::path::PathBuf, cx: &mut Context<FolderView>) {
+    let linked = linked_snapshot(&folder, cx);
+    match linked.filter(|_| folder.is_dir()) {
+        Some(link) => open_snapshot_file(view, link.file, Some(folder), cx),
+        None => import_snapshot(view, cx),
+    }
+}
+
+/// One daily refresh: rescan the folder against its stored snapshot,
+/// rewrite the same file atomically, and report what changed. The old
+/// file is never deleted: a failed build, parse or write leaves it
+/// untouched, and the error comes back as a string for the quiet note.
+fn refresh_one(link: rf_core::snapshot::SnapshotLink) -> (rf_core::snapshot::SnapshotLink, Result<(usize, usize, usize), String>) {
+    let out = (|| -> Result<(usize, usize, usize), String> {
+        if !link.folder.is_dir() {
+            return Err(t!("Klasör bulunamadı").to_string());
+        }
+        let text = std::fs::read_to_string(&link.file).map_err(|e| e.to_string())?;
+        let old = rf_core::snapshot::Snapshot::parse(&text).map_err(|e| e.to_string())?;
+        let old_provider = rf_core::snapshot::SnapshotProvider::from_snapshot(&old, Some(&link.folder));
+        let (fresh, _) = rf_core::snapshot::refresh_snapshot(&old, &link.folder, &|_, _| {}, &|| false).map_err(|e| e.to_string())?;
+        let new_provider = rf_core::snapshot::SnapshotProvider::from_snapshot(&fresh, Some(&link.folder));
+        let d = rf_core::snapshot::diff(&old_provider, &new_provider);
+        let json = rf_core::snapshot::to_json(&fresh).map_err(|e| e.to_string())?;
+        rf_core::snapshot::write_snapshot_file(&link.file, &json).map_err(|e| e.to_string())?;
+        Ok((d.added.len(), d.removed.len(), d.changed.len()))
+    })();
+    (link, out)
+}
+
+/// Start the once-per-process daily snapshot updater: a check on app
+/// start, then every hour while the app runs. Quiet: a Status Center
+/// note only when a snapshot was actually updated or failed; nothing
+/// when nothing was due. It never runs while another operation is
+/// active (a copy, a hash, a create), and it never deletes a snapshot
+/// on failure — the old file stays. Default on; Settings -> Files &
+/// folders -> "Anlık görüntüler her gün güncellensin" turns it off.
+pub(crate) fn schedule_daily_updates(cx: &mut gpui::App) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    cx.spawn(async move |cx| loop {
+        // Cheap reads on the UI thread: enabled? anything linked?
+        // anything else running? anything due?
+        let plan = match cx.update(|cx| {
+            let s = cx.global::<crate::settings::Settings>();
+            if !s.snapshot_daily_update || s.snapshot_links.is_empty() {
+                return None;
+            }
+            let running = cx.try_global::<crate::status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running());
+            if running > 0 {
+                return None;
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let due: Vec<rf_core::snapshot::SnapshotLink> =
+                s.snapshot_links.iter().filter(|l| rf_core::snapshot::is_due(l.updated_ms, now)).cloned().collect();
+            if due.is_empty() {
+                return None;
+            }
+            Some((now, due))
+        }) {
+            Ok(p) => p,
+            Err(_) => break, // the app is gone; stop the loop
+        };
+        let Some((now, due)) = plan else {
+            cx.background_executor().timer(std::time::Duration::from_secs(3600)).await;
+            continue;
+        };
+        // The rescans run off the UI thread, one folder at a time.
+        let results = cx
+            .background_executor()
+            .spawn(async move {
+                let mut out = Vec::new();
+                for link in due {
+                    out.push(refresh_one(link));
+                }
+                out
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            let mut updated: Vec<String> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+            for (link, res) in results {
+                match res {
+                    Ok((added, removed, changed)) => {
+                        updated.push(
+                            link.folder
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| link.folder.to_string_lossy().into_owned()),
+                        );
+                        // Only record the update if nothing newer
+                        // replaced this link meanwhile (a manual
+                        // create wins over the background refresh).
+                        crate::settings::update(cx, |s| {
+                            if let Some(l) = s.snapshot_links.iter_mut().find(|l| l.file == link.file) {
+                                if l.updated_ms == link.updated_ms {
+                                    l.updated_ms = now;
+                                    l.last_added = added;
+                                    l.last_removed = removed;
+                                    l.last_changed = changed;
+                                }
+                            }
+                        });
+                    }
+                    Err(why) => failed.push(format!("{}: {why}", link.folder.display())),
+                }
+            }
+            if updated.is_empty() && failed.is_empty() {
+                return;
+            }
+            if !failed.is_empty() {
+                let detail = format!("{} — {}", t!("Anlık görüntü güncellenemedi"), failed.join("; "));
+                crate::status_center::start(cx, t!("Anlık görüntü güncelleme").to_string(), move |_| Err(anyhow::anyhow!(detail)));
+            } else {
+                let title = format!("{}: {}", t!("Anlık görüntü güncellendi"), updated.join(", "));
+                crate::status_center::start(cx, title, move |_| Ok(true));
+            }
+        });
+        cx.background_executor().timer(std::time::Duration::from_secs(3600)).await;
+    })
+    .detach();
 }

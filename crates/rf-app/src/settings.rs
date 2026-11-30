@@ -861,6 +861,18 @@ pub struct Settings {
     pub name_index: bool,
     /// Folders left out of the name index (searching inside them walks the disk).
     pub index_excluded: Vec<String>,
+    /// Folders with a remembered snapshot (created from the folder's
+    /// right-click menu, or linked from a snapshot banner): the folder,
+    /// the `Snapshot_*.json` file, when it was last (re)built, and the
+    /// last daily update's change counts. The daily updater rescans a
+    /// folder whose snapshot is over a day old.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_links: Vec<rf_core::snapshot::SnapshotLink>,
+    /// The daily background update of remembered snapshots (on by
+    /// default): each linked folder is rescanned at most once a day and
+    /// its snapshot file rewritten. Off: snapshots are only rebuilt
+    /// from the folder's right-click menu.
+    pub snapshot_daily_update: bool,
     /// Hard drives (disks with a seek penalty) in the name index too: off by default, walking one is minutes of audible seeking.
     pub index_hard_drives: bool,
 
@@ -1251,6 +1263,8 @@ impl Default for Settings {
             search_index: true,
             name_index: true,
             index_excluded: Vec::new(),
+            snapshot_links: Vec::new(),
+            snapshot_daily_update: true,
             index_hard_drives: false,
             ide_button: IdePref::GitRepos,
             ide_path: String::new(),

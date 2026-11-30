@@ -1299,6 +1299,9 @@ impl Workspace {
         let places = self.places.clone();
         let images = self.images.clone();
         let tab = cx.new(|cx| FolderView::new(loc, places, images, cx));
+        // The daily snapshot updater starts once per process, on the
+        // first tab: a start-up check, then hourly while the app runs.
+        crate::snapshot_ui::schedule_daily_updates(cx);
         if let Some(pk) = self.picker.clone() {
             tab.update(cx, |v, cx| v.set_picking(pk.patterns(), pk.folders_only(), cx));
         }
