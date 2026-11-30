@@ -21,6 +21,12 @@ pub enum Location {
     DiskUsage(PathBuf),
     /// HyperDownload's page: what is downloading and what was downloaded.
     Downloads,
+    /// A browsed HTML-explorer snapshot (`Snapshot_*.json`): `file` is the JSON file, `root`
+    /// the real folder it was mapped onto (`None` = detached / offline: entries are virtual
+    /// `snapshot://<name>/…` paths and read-only), `dir` the virtual folder being shown.
+    Snapshot { name: String, file: PathBuf, root: Option<PathBuf>, dir: PathBuf },
+    /// Gallery: the pictures and videos under a folder, in one view.
+    Gallery(PathBuf),
 }
 
 impl Location {
@@ -74,6 +80,13 @@ impl Location {
             Location::Path(p) => Location::Path(clean_path(&p)),
             Location::Search { root, query } => Location::Search { root: clean_path(&root), query },
             Location::DiskUsage(p) => Location::DiskUsage(clean_path(&p)),
+            Location::Gallery(p) => Location::Gallery(clean_path(&p)),
+            Location::Snapshot { name, file, root, dir } => Location::Snapshot {
+                name,
+                file: clean_path(&file),
+                root: root.map(|r| clean_path(&r)),
+                dir: clean_path(&dir),
+            },
             other => other,
         }
     }
@@ -83,6 +96,10 @@ impl Location {
             Location::Path(p) => Some(p),
             // (a search with no folder, started on Home, has no folder for commands: issue 377)
             Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
+            Location::Gallery(p) => Some(p),
+            // a snapshot is virtual (detached) or historical (mapped): its dir must never be
+            // handed to a file-system operation as if it were a live folder
+            Location::Snapshot { .. } => None,
             _ => None,
         }
     }
@@ -98,6 +115,22 @@ impl Location {
                 Some(par) if !par.as_os_str().is_empty() => Some(Location::Path(par.to_path_buf())),
                 _ => Some(Location::Home),
             },
+            Location::Gallery(p) => match p.parent() {
+                Some(par) if !par.as_os_str().is_empty() => Some(Location::Path(par.to_path_buf())),
+                _ => Some(Location::Home),
+            },
+            Location::Snapshot { name, file, root, dir } => {
+                let top = root.clone().unwrap_or_else(|| crate::snapshot::virtual_root(name));
+                if dir == &top {
+                    return Some(Location::Home);
+                }
+                dir.parent().filter(|par| !par.as_os_str().is_empty()).map(|par| Location::Snapshot {
+                    name: name.clone(),
+                    file: file.clone(),
+                    root: root.clone(),
+                    dir: par.to_path_buf(),
+                })
+            }
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads => {
@@ -121,6 +154,8 @@ impl Location {
             Location::DiskUsage(p) => format!("Disk kullanımı — {}", display_name(p)),
             Location::Downloads => "HyperDownload".into(),
             Location::Path(p) => display_name(p),
+            Location::Snapshot { name, .. } => format!("Anlık görüntü: {name}"),
+            Location::Gallery(p) => format!("Galeri — {}", display_name(p)),
         }
     }
 }

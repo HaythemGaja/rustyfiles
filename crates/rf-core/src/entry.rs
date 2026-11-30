@@ -41,6 +41,10 @@ pub struct Entry {
     /// File Explorer, this misleads the user into thinking the folders/files are not in place"). The list marks it with Explorer's
     /// arrow. Other reparse points (cloud placeholders, deduplicated files) are not links. Set by the folder listing.
     pub link: bool,
+    /// A historical entry from an imported HTML-explorer snapshot (`Snapshot_*.json`), not a live
+    /// file on disk: Delete / Rename / Move / Open-With are disabled for it, and a detached
+    /// (offline) one must never reach a file-system operation. Set by the snapshot listing.
+    pub snapshot: bool,
 }
 
 impl Entry {
@@ -49,7 +53,18 @@ impl Entry {
             Some(i) if kind == EntryKind::File && i > 0 && i + 1 < name.len() => shared_ext(&name[i + 1..]),
             _ => shared_ext(""),
         };
-        Self { name: name.into(), ext, kind, size, modified_ms, created_ms, attrs, label: None, link: false }
+        Self { name: name.into(), ext, kind, size, modified_ms, created_ms, attrs, label: None, link: false, snapshot: false }
+    }
+
+    /// Mark this entry as coming from an imported snapshot (historical, read-only).
+    pub fn mark_snapshot(mut self) -> Self {
+        self.snapshot = true;
+        self
+    }
+
+    /// True for a historical snapshot entry: destructive operations are disabled for it.
+    pub fn is_snapshot(&self) -> bool {
+        self.snapshot
     }
 
     /// The name to show (and sort and type-select by): the localized one when there is one.

@@ -308,6 +308,14 @@ impl SnapshotEntry {
     }
 }
 
+/// The virtual root a detached (offline) snapshot is browsed under:
+/// `snapshot://<name>/`. The name is sanitised (see [`virtual_root_name`]) so it
+/// cannot reshape the virtual tree. One place, used by `flatten`, the
+/// provider, and [`Location::parent`](crate::Location::parent).
+pub fn virtual_root(name: &str) -> PathBuf {
+    PathBuf::from(format!("snapshot://{}", virtual_root_name(name)))
+}
+
 /// The snapshot name as used in a virtual-path prefix: separators and
 /// `:` are replaced, so a name like `a/b` cannot reshape the virtual
 /// tree. One place, used by both `flatten` and `SnapshotProvider`.
@@ -379,7 +387,7 @@ pub fn flatten(snap: &Snapshot, root: Option<&Path>) -> (Vec<SnapshotEntry>, usi
         let path = match root {
             Some(r) => r.join(&rel),
             None => {
-                let mut p = PathBuf::from(format!("snapshot://{}", virtual_root_name(&snap.name)));
+                let mut p = virtual_root(&snap.name);
                 p.push(&rel);
                 p
             }
@@ -704,7 +712,7 @@ impl SnapshotProvider {
         let (entries, dropped) = flatten(snap, root);
         let root_path = match root {
             Some(r) => r.to_path_buf(),
-            None => PathBuf::from(format!("snapshot://{}", virtual_root_name(&snap.name))),
+            None => virtual_root(&snap.name),
         };
         Self {
             name: snap.name.clone(),
@@ -774,5 +782,167 @@ impl SnapshotProvider {
             .iter()
             .filter(|e| e.path().parent() == Some(dir))
             .collect()
+    }
+
+    /// An entry's key inside this snapshot: its path relative to the
+    /// provider root. Two providers of the same folder (mapped onto the
+    /// same root, or both detached under the same virtual root) give the
+    /// same key for the same file, so [`diff`] can match them even when
+    /// the snapshot files themselves have different names/dates.
+    pub fn relative_key(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+    }
+}
+
+/// What changed between two snapshots of the same folder, keyed by
+/// relative path (`added`/`removed` carry the one entry that exists,
+/// `changed` carries old then new). `changed` = size, date or kind
+/// differs. Pure: no disk access, so it is testable on any platform.
+#[derive(Debug, Default)]
+pub struct SnapshotDiff {
+    pub added: Vec<(PathBuf, Entry)>,
+    pub removed: Vec<(PathBuf, Entry)>,
+    pub changed: Vec<(PathBuf, Entry, Entry)>,
+}
+
+impl SnapshotDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+
+    pub fn total(&self) -> usize {
+        self.added.len() + self.removed.len() + self.changed.len()
+    }
+}
+
+pub fn diff(old: &SnapshotProvider, new: &SnapshotProvider) -> SnapshotDiff {
+    use std::collections::HashMap;
+    let mut out = SnapshotDiff::default();
+    let mut new_by_key: HashMap<String, &SnapshotEntry> =
+        new.entries.iter().map(|e| (new.relative_key(e.path()), e)).collect();
+    for e in old.entries.iter() {
+        let key = old.relative_key(e.path());
+        match new_by_key.remove(&key) {
+            None => out.removed.push((e.path().to_path_buf(), e.entry.clone())),
+            Some(n) if n.entry.size != e.entry.size || n.entry.modified_ms != e.entry.modified_ms || n.entry.kind != e.entry.kind => {
+                out.changed.push((e.path().to_path_buf(), e.entry.clone(), n.entry.clone()))
+            }
+            Some(_) => {}
+        }
+    }
+    for e in new_by_key.values() {
+        out.added.push((e.path().to_path_buf(), e.entry.clone()));
+    }
+    // Stable order: document order within each group (added comes from a
+    // hash map, so sort it back into flatten order).
+    let order: HashMap<String, usize> =
+        new.entries.iter().enumerate().map(|(i, e)| (new.relative_key(e.path()), i)).collect();
+    out.added.sort_by_key(|(p, _)| order.get(&new.relative_key(p)).copied().unwrap_or(usize::MAX));
+    out
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+    use crate::Location;
+
+    const OLD: &str = r#"{"name":"Docs","isSnapshot":true,"fullPath":"Docs","children":[
+        {"name":"keep.txt","type":"file","size":"1 KB","date":"11/27/2026","fullPath":"Docs\\keep.txt"},
+        {"name":"gone.txt","type":"file","size":"2 KB","date":"11/27/2026","fullPath":"Docs\\gone.txt"},
+        {"name":"edit.txt","type":"file","size":"3 KB","date":"11/27/2026","fullPath":"Docs\\edit.txt"}]}"#;
+    const NEW: &str = r#"{"name":"Docs","isSnapshot":true,"fullPath":"Docs","children":[
+        {"name":"keep.txt","type":"file","size":"1 KB","date":"11/27/2026","fullPath":"Docs\\keep.txt"},
+        {"name":"edit.txt","type":"file","size":"4 KB","date":"11/28/2026","fullPath":"Docs\\edit.txt"},
+        {"name":"fresh.txt","type":"file","size":"5 KB","date":"11/28/2026","fullPath":"Docs\\fresh.txt"}]}"#;
+
+    #[test]
+    fn diff_finds_added_removed_changed() {
+        let root = Path::new(r"D:\Docs");
+        let old = SnapshotProvider::from_json(OLD, Some(root)).unwrap();
+        let new = SnapshotProvider::from_json(NEW, Some(root)).unwrap();
+        let d = diff(&old, &new);
+        assert_eq!(d.removed.len(), 1);
+        assert_eq!(d.removed[0].1.name.as_ref(), "gone.txt");
+        assert_eq!(d.added.len(), 1);
+        assert_eq!(d.added[0].1.name.as_ref(), "fresh.txt");
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].1.name.as_ref(), "edit.txt");
+        assert_eq!(d.changed[0].1.size, 3 * 1024);
+        assert_eq!(d.changed[0].2.size, 4 * 1024);
+        assert_eq!(d.total(), 3);
+        // Identical snapshots: nothing.
+        let d2 = diff(&old, &old);
+        assert!(d2.is_empty());
+    }
+
+    #[test]
+    fn diff_keys_by_relative_path_not_snapshot_name() {
+        // Two detached snapshots of the same folder have different
+        // virtual roots (different file names) but the same relative
+        // keys, so an unchanged file is not reported as removed+added.
+        let old = SnapshotProvider::from_json(OLD, None).unwrap();
+        let new = SnapshotProvider::from_json(NEW, None).unwrap();
+        let d = diff(&old, &new);
+        assert_eq!(d.removed.len(), 1);
+        assert_eq!(d.added.len(), 1);
+        assert_eq!(d.changed.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths; a Unix test comes below")]
+    fn snapshot_location_parents_and_titles_windows() {
+        let loc = Location::Snapshot {
+            name: "Docs".into(),
+            file: PathBuf::from(r"D:\Docs\Snapshot_Docs_2026-11-28.json"),
+            root: Some(PathBuf::from(r"D:\Docs")),
+            dir: PathBuf::from(r"D:\Docs\sub"),
+        };
+        assert_eq!(loc.path(), None, "a snapshot dir must never reach fs ops");
+        assert_eq!(loc.title(), "Anlık görüntü: Docs");
+        assert_eq!(
+            loc.parent(),
+            Some(Location::Snapshot {
+                name: "Docs".into(),
+                file: PathBuf::from(r"D:\Docs\Snapshot_Docs_2026-11-28.json"),
+                root: Some(PathBuf::from(r"D:\Docs")),
+                dir: PathBuf::from(r"D:\Docs"),
+            })
+        );
+        // The snapshot root goes Home.
+        let top = Location::Snapshot { name: "Docs".into(), file: PathBuf::from(r"D:\x.json"), root: Some(PathBuf::from(r"D:\Docs")), dir: PathBuf::from(r"D:\Docs") };
+        assert_eq!(top.parent(), Some(Location::Home));
+        // Gallery: a path, up to the real parent.
+        let g = Location::Gallery(PathBuf::from(r"D:\Pics\2026"));
+        assert_eq!(g.path(), Some(Path::new(r"D:\Pics\2026")));
+        assert_eq!(g.parent(), Some(Location::Path(PathBuf::from(r"D:\Pics"))));
+        assert_eq!(g.title(), "Galeri — 2026");
+    }
+
+    #[test]
+    fn snapshot_location_parents_detached_and_unix() {
+        // Detached: the virtual root goes Home, a subfolder goes to the root.
+        let det = Location::Snapshot {
+            name: "Docs".into(),
+            file: PathBuf::from("/tmp/x.json"),
+            root: None,
+            dir: virtual_root("Docs"),
+        };
+        assert_eq!(det.path(), None, "a snapshot dir must never reach fs ops");
+        assert_eq!(det.title(), "Anlık görüntü: Docs");
+        assert_eq!(det.parent(), Some(Location::Home));
+        let det_sub = Location::Snapshot {
+            name: "Docs".into(),
+            file: PathBuf::from("/tmp/x.json"),
+            root: None,
+            dir: virtual_root("Docs").join("sub"),
+        };
+        assert_eq!(det_sub.parent(), Some(det.clone()));
+        // Gallery on Unix paths.
+        let g = Location::Gallery(PathBuf::from("/home/haythem/Pics/2026"));
+        assert_eq!(g.path(), Some(Path::new("/home/haythem/Pics/2026")));
+        assert_eq!(g.parent(), Some(Location::Path(PathBuf::from("/home/haythem/Pics"))));
+        assert_eq!(g.title(), "Galeri — 2026");
     }
 }
