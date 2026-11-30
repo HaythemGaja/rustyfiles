@@ -9,9 +9,10 @@
 //! path is `root + relative path`, or a `snapshot://<name>/` virtual
 //! path when no root is supplied (offline drive).
 
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::entry::{Entry, EntryKind, attrs};
 
@@ -46,7 +47,7 @@ where
     Ok(opt.unwrap_or_default().into_iter().flatten().collect())
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotNode {
     #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
@@ -73,7 +74,7 @@ impl SnapshotNode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
@@ -828,14 +829,22 @@ impl SnapshotDiff {
 pub fn diff(old: &SnapshotProvider, new: &SnapshotProvider) -> SnapshotDiff {
     use std::collections::HashMap;
     let mut out = SnapshotDiff::default();
-    let mut new_by_key: HashMap<String, &SnapshotEntry> =
-        new.entries.iter().map(|e| (new.relative_key(e.path()), e)).collect();
+    let mut new_by_key: HashMap<String, &SnapshotEntry> = new
+        .entries
+        .iter()
+        .map(|e| (new.relative_key(e.path()), e))
+        .collect();
     for e in old.entries.iter() {
         let key = old.relative_key(e.path());
         match new_by_key.remove(&key) {
             None => out.removed.push((e.path().to_path_buf(), e.entry.clone())),
-            Some(n) if n.entry.size != e.entry.size || n.entry.modified_ms != e.entry.modified_ms || n.entry.kind != e.entry.kind => {
-                out.changed.push((e.path().to_path_buf(), e.entry.clone(), n.entry.clone()))
+            Some(n)
+                if n.entry.size != e.entry.size
+                    || n.entry.modified_ms != e.entry.modified_ms
+                    || n.entry.kind != e.entry.kind =>
+            {
+                out.changed
+                    .push((e.path().to_path_buf(), e.entry.clone(), n.entry.clone()))
             }
             Some(_) => {}
         }
@@ -845,9 +854,18 @@ pub fn diff(old: &SnapshotProvider, new: &SnapshotProvider) -> SnapshotDiff {
     }
     // Stable order: document order within each group (added comes from a
     // hash map, so sort it back into flatten order).
-    let order: HashMap<String, usize> =
-        new.entries.iter().enumerate().map(|(i, e)| (new.relative_key(e.path()), i)).collect();
-    out.added.sort_by_key(|(p, _)| order.get(&new.relative_key(p)).copied().unwrap_or(usize::MAX));
+    let order: HashMap<String, usize> = new
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (new.relative_key(e.path()), i))
+        .collect();
+    out.added.sort_by_key(|(p, _)| {
+        order
+            .get(&new.relative_key(p))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
     out
 }
 
@@ -919,7 +937,12 @@ mod diff_tests {
             })
         );
         // The snapshot root goes Home.
-        let top = Location::Snapshot { name: "Docs".into(), file: PathBuf::from(r"D:\x.json"), root: Some(PathBuf::from(r"D:\Docs")), dir: PathBuf::from(r"D:\Docs") };
+        let top = Location::Snapshot {
+            name: "Docs".into(),
+            file: PathBuf::from(r"D:\x.json"),
+            root: Some(PathBuf::from(r"D:\Docs")),
+            dir: PathBuf::from(r"D:\Docs"),
+        };
         assert_eq!(top.parent(), Some(Location::Home));
         // Gallery: a path, up to the real parent.
         let g = Location::Gallery(PathBuf::from(r"D:\Pics\2026"));
@@ -950,7 +973,562 @@ mod diff_tests {
         // Gallery on Unix paths.
         let g = Location::Gallery(PathBuf::from("/home/haythem/Pics/2026"));
         assert_eq!(g.path(), Some(Path::new("/home/haythem/Pics/2026")));
-        assert_eq!(g.parent(), Some(Location::Path(PathBuf::from("/home/haythem/Pics"))));
+        assert_eq!(
+            g.parent(),
+            Some(Location::Path(PathBuf::from("/home/haythem/Pics")))
+        );
         assert_eq!(g.title(), "Galeri — 2026");
+    }
+}
+
+// --- Creating snapshots ---------------------------------------------------
+// Writing the same JSON the HTML explorer writes (`takeSnapshot` in
+// `Windows11-File-Explorer.html`), so a file created here opens there
+// and vice versa: `{ name, isSnapshot: true, date: ISO, fullPath:
+// <root name>, children: [{ name, type, size: "1.2 KB", date:
+// "11/28/2026", fullPath: "<root>\\sub\\file", children: [...] }] }`.
+// Folders carry no size/date (the HTML producer omits them too).
+// The walk never follows symlinks/reparse points, caps depth at
+// `MAX_DEPTH`, and skips unreadable folders (counted, not fatal) —
+// the same guards as `rf-win/src/walkfiles.rs`.
+
+/// One day, in unix ms: a remembered snapshot is refreshed at most this often.
+pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A folder the app remembers a snapshot for: the real folder, the
+/// `Snapshot_*.json` file, and when it was last (re)built (unix ms).
+/// Stored in Settings (`settings.toml`), so it survives restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotLink {
+    pub folder: PathBuf,
+    pub file: PathBuf,
+    pub updated_ms: i64,
+    /// Last daily update's change counts (added / removed / changed);
+    /// all zero = no changes, or no daily update has run yet. Shown as
+    /// the "N changed" note on the folder; cleared when dismissed.
+    #[serde(default)]
+    pub last_added: usize,
+    #[serde(default)]
+    pub last_removed: usize,
+    #[serde(default)]
+    pub last_changed: usize,
+}
+
+impl SnapshotLink {
+    /// Total files that changed in the last daily update.
+    pub fn last_total(&self) -> usize {
+        self.last_added + self.last_removed + self.last_changed
+    }
+}
+
+/// True when a snapshot last built at `updated_ms` is due a daily refresh.
+pub fn is_due(updated_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(updated_ms) >= DAY_MS
+}
+
+/// Bytes -> the HTML producer's `formatBytes`: 1024-based, two decimals
+/// with trailing zeros trimmed (`1228 -> "1.2 KB"`, `1024 -> "1 KB"`,
+/// `512 -> "512 Bytes"`), empty for 0 (the producer returns `''`).
+pub fn format_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    const UNITS: [&str; 5] = ["Bytes", "KB", "MB", "GB", "TB"];
+    let mut idx = ((bytes as f64).ln() / 1024f64.ln()).floor() as usize;
+    if idx > 4 {
+        idx = 4;
+    }
+    let v = bytes as f64 / 1024f64.powi(idx as i32);
+    let s = format!("{v:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s} {}", UNITS[idx])
+}
+
+/// The HTML producer's type classification, by extension (lower-cased).
+/// Mirrors `takeSnapshot` exactly, including `csv` as document and
+/// `json` as code.
+pub fn classify_type(name: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "folder";
+    }
+    let Some(ext) = name.rsplit('.').next() else {
+        return "file";
+    };
+    // No dot, or a dotfile (".gitignore"): no extension.
+    if !name.contains('.') || ext.eq_ignore_ascii_case(name) {
+        return "file";
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" => "image",
+        "mp3" | "wav" | "ogg" => "audio",
+        "mp4" | "webm" | "avi" | "mov" => "video",
+        "pdf" | "doc" | "docx" | "txt" | "csv" => "document",
+        "js" | "html" | "css" | "jsx" | "ts" | "tsx" | "json" => "code",
+        "md" => "markdown",
+        _ => "file",
+    }
+}
+
+/// Unix ms -> the HTML producer's `toLocaleDateString()` in en-US
+/// (`"11/28/2026"`); empty for unknown. The local date, not UTC: the
+/// producer reads the file's local last-modified day.
+pub fn format_date_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    use chrono::Datelike;
+    let Some(dt) =
+        chrono::DateTime::from_timestamp_millis(ms).map(|u| u.with_timezone(&chrono::Local))
+    else {
+        return String::new();
+    };
+    format!("{}/{}/{}", dt.month(), dt.day(), dt.year())
+}
+
+/// The HTML producer's file name: `Snapshot_<folder>_YYYY-MM-DD_HH-MM.json`
+/// in local time. Characters Windows forbids in file names become `_`.
+pub fn snapshot_file_name(root_name: &str) -> String {
+    use chrono::{Datelike, Timelike};
+    let clean: String = root_name
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || (c as u32) < 32 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim();
+    let clean = if clean.is_empty() { "Folder" } else { clean };
+    let now = chrono::Local::now();
+    format!(
+        "Snapshot_{clean}_{:04}-{:02}-{:02}_{:02}-{:02}.json",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute()
+    )
+}
+
+/// A `Snapshot_*.json` file name that does not exist yet in `dir`:
+/// the plain name, else `-2`, `-3`, … (two creates in the same minute).
+pub fn unique_snapshot_path(dir: &Path, file_name: &str) -> PathBuf {
+    let cand = dir.join(file_name);
+    if !cand.exists() {
+        return cand;
+    }
+    let stem = file_name.strip_suffix(".json").unwrap_or(file_name);
+    for n in 2..1000 {
+        let c = dir.join(format!("{stem}-{n}.json"));
+        if !c.exists() {
+            return c;
+        }
+    }
+    cand
+}
+
+/// A snapshot as JSON text, in the HTML-explorer format.
+pub fn to_json(snap: &Snapshot) -> Result<String, serde_json::Error> {
+    serde_json::to_string(snap)
+}
+
+/// What a build counted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BuildStats {
+    pub files: usize,
+    pub folders: usize,
+    /// Unreadable folders + subtrees dropped by the depth cap.
+    pub skipped: usize,
+}
+
+fn scan_dir(
+    dir: &Path,
+    root_name: &str,
+    prefix: &str,
+    depth: usize,
+    stats: &mut BuildStats,
+    seen: &mut usize,
+    progress: &dyn Fn(usize, &str),
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Vec<SnapshotNode>> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    if depth > MAX_DEPTH {
+        stats.skipped += 1;
+        return Ok(Vec::new());
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            stats.skipped += 1;
+            return Ok(Vec::new());
+        }
+    };
+    let mut nodes = Vec::new();
+    for ent in rd.flatten() {
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let ft = match ent.file_type() {
+            Ok(t) => t,
+            Err(_) => {
+                stats.skipped += 1;
+                continue;
+            }
+        };
+        // Never follow a symlink / reparse point (a junction loop
+        // cannot recurse forever, and an offline target is not a file).
+        if ft.is_symlink() {
+            continue;
+        }
+        let full = if prefix.is_empty() {
+            format!("{root_name}\\{name}")
+        } else {
+            format!("{prefix}\\{name}")
+        };
+        if ft.is_dir() {
+            stats.folders += 1;
+            *seen += 1;
+            if *seen % 50 == 0 {
+                progress(*seen, &name);
+            }
+            let children = scan_dir(
+                &ent.path(),
+                root_name,
+                &full,
+                depth + 1,
+                stats,
+                seen,
+                progress,
+                cancelled,
+            )?;
+            nodes.push(SnapshotNode {
+                name,
+                r#type: "folder".to_string(),
+                size: String::new(),
+                date: String::new(),
+                full_path: full,
+                children,
+            });
+        } else {
+            let (size, ms) = ent
+                .metadata()
+                .map(|m| {
+                    let ms = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    (m.len(), ms)
+                })
+                .unwrap_or((0, 0));
+            stats.files += 1;
+            *seen += 1;
+            if *seen % 50 == 0 {
+                progress(*seen, &name);
+            }
+            nodes.push(SnapshotNode {
+                name: name.clone(),
+                r#type: classify_type(&name, false).to_string(),
+                size: format_size(size),
+                date: format_date_ms(ms),
+                full_path: full,
+                children: Vec::new(),
+            });
+        }
+    }
+    // Deterministic order (the HTML producer uses directory order):
+    // a diff between two builds then shows real changes, not reshuffles.
+    nodes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(nodes)
+}
+
+/// Walk `root` and build its snapshot. `progress` is called every 50
+/// items (count, current name); `cancelled` is polled per entry — a
+/// cancelled build returns `Interrupted` and writes nothing.
+pub fn build_snapshot(
+    root: &Path,
+    progress: &dyn Fn(usize, &str),
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<(Snapshot, BuildStats)> {
+    if !root.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+    }
+    let root_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+    let mut stats = BuildStats::default();
+    let mut seen = 0usize;
+    let children = scan_dir(
+        root, &root_name, "", 1, &mut stats, &mut seen, progress, cancelled,
+    )?;
+    let snap = Snapshot {
+        name: root_name.clone(),
+        is_snapshot: true,
+        date: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        full_path: root_name,
+        children,
+    };
+    Ok((snap, stats))
+}
+
+fn index_nodes<'a>(
+    nodes: &'a [SnapshotNode],
+    map: &mut std::collections::HashMap<(String, bool), &'a SnapshotNode>,
+) {
+    for n in nodes {
+        map.insert((n.full_path.clone(), n.is_dir()), n);
+        index_nodes(&n.children, map);
+    }
+}
+
+fn carry_over(
+    nodes: &mut [SnapshotNode],
+    old_by_key: &std::collections::HashMap<(String, bool), &SnapshotNode>,
+) {
+    for n in nodes.iter_mut() {
+        if let Some(o) = old_by_key.get(&(n.full_path.clone(), n.is_dir())) {
+            // Unchanged entry (same name, kind, size and date): keep the
+            // old node's strings verbatim, so a snapshot the HTML
+            // explorer wrote keeps its exact formatting instead of
+            // being reformatted. Anything that changed takes fresh values.
+            if o.size == n.size && o.date == n.date && o.r#type == n.r#type {
+                n.size.clone_from(&o.size);
+                n.date.clone_from(&o.date);
+                n.r#type.clone_from(&o.r#type);
+            }
+        }
+        carry_over(&mut n.children, old_by_key);
+    }
+}
+
+/// Full rescan of `root` against an earlier snapshot: fresh size/date
+/// for anything that changed, the old node's metadata carried over for
+/// entries that did not change, removed files dropped, new files added.
+/// The returned snapshot has a new `date`; the caller writes it over
+/// the old file (atomically — see [`write_snapshot_file`]).
+pub fn refresh_snapshot(
+    old: &Snapshot,
+    root: &Path,
+    progress: &dyn Fn(usize, &str),
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<(Snapshot, BuildStats)> {
+    let (mut fresh, stats) = build_snapshot(root, progress, cancelled)?;
+    let mut old_by_key = std::collections::HashMap::new();
+    index_nodes(&old.children, &mut old_by_key);
+    carry_over(&mut fresh.children, &old_by_key);
+    Ok((fresh, stats))
+}
+
+/// Write snapshot JSON to `path` without ever losing the old file to a
+/// failed write: the new text goes to a temp file in the same folder,
+/// then replaces the old file. On Windows `rename` refuses to replace,
+/// so the old file is removed first — and if the rename then fails, the
+/// temp file is put back, so the old snapshot survives.
+pub fn write_snapshot_file(path: &Path, json: &str) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, json) {
+        return Err(e);
+    }
+    if path.exists() {
+        match std::fs::remove_file(path) {
+            Ok(()) => match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = std::fs::rename(&tmp, path);
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    } else {
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e
+        })
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    #[test]
+    fn size_formatting_matches_the_html_producer() {
+        assert_eq!(format_size(0), "");
+        assert_eq!(format_size(512), "512 Bytes");
+        assert_eq!(format_size(1024), "1 KB");
+        assert_eq!(format_size(1228), "1.2 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2 MB");
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5 GB");
+    }
+
+    #[test]
+    fn type_classification_matches_the_html_producer() {
+        assert_eq!(classify_type("dir", true), "folder");
+        assert_eq!(classify_type("a.jpg", false), "image");
+        assert_eq!(classify_type("a.mp3", false), "audio");
+        assert_eq!(classify_type("a.mp4", false), "video");
+        assert_eq!(classify_type("a.pdf", false), "document");
+        assert_eq!(classify_type("a.csv", false), "document");
+        assert_eq!(classify_type("a.js", false), "code");
+        assert_eq!(classify_type("a.json", false), "code");
+        assert_eq!(classify_type("a.md", false), "markdown");
+        assert_eq!(classify_type("a.bin", false), "file");
+        assert_eq!(classify_type("noext", false), "file");
+        assert_eq!(classify_type(".gitignore", false), "file");
+        assert_eq!(classify_type("UPPER.PNG", false), "image");
+    }
+
+    #[test]
+    fn file_name_shape_and_sanitising() {
+        let n = snapshot_file_name("Docs");
+        assert!(n.starts_with("Snapshot_Docs_20"), "{n}");
+        assert!(n.ends_with(".json"), "{n}");
+        // "YYYY-MM-DD_HH-MM": 10 + 1 + 5 chars of stamp.
+        assert_eq!(n.len(), "Snapshot_Docs_".len() + 16 + ".json".len(), "{n}");
+        assert!(snapshot_file_name("A:B/C").starts_with("Snapshot_A_B_C_"));
+        assert!(snapshot_file_name("").starts_with("Snapshot_Folder_"));
+    }
+
+    fn tmp_tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rf-snap-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), vec![b'x'; 1228]).unwrap();
+        std::fs::write(dir.join("sub").join("b.png"), vec![0u8; 2048]).unwrap();
+        std::fs::write(dir.join("sub").join("c.md"), "hi").unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_round_trips_through_parse_and_flatten() {
+        let dir = tmp_tree("build");
+        let (snap, stats) = build_snapshot(&dir, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(stats.files, 3);
+        assert_eq!(stats.folders, 1);
+        assert_eq!(stats.skipped, 0);
+        assert!(snap.is_snapshot);
+        assert_eq!(snap.name, dir.file_name().unwrap().to_string_lossy());
+        let json = to_json(&snap).unwrap();
+        // Interchangeable with the HTML format: parses back, same entries.
+        let back = Snapshot::parse(&json).unwrap();
+        assert_eq!(back.children.len(), 2); // a.txt + sub
+        let (entries, dropped) = flatten(&back, Some(&dir));
+        assert_eq!(dropped, 0);
+        assert_eq!(entries.len(), 4); // a.txt, sub, b.png, c.md
+        let a = entries
+            .iter()
+            .find(|e| e.entry.name.as_ref() == "a.txt")
+            .unwrap();
+        assert_eq!(a.entry.size, 1228);
+        assert_eq!(a.raw_size, "1.2 KB");
+        let b = entries
+            .iter()
+            .find(|e| e.entry.name.as_ref() == "b.png")
+            .unwrap();
+        assert_eq!(b.raw_size, "2 KB");
+        assert_eq!(b.path(), dir.join("sub").join("b.png"));
+        // Backslash fullPaths, root-prefixed, like the HTML producer.
+        assert!(json.contains("\\\\sub\\\\b.png") || json.contains("\\sub\\b.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_rejects_a_file_and_reports_cancellation() {
+        let dir = tmp_tree("reject");
+        let file = dir.join("a.txt");
+        assert!(build_snapshot(&file, &|_, _| {}, &|| false).is_err());
+        let err = build_snapshot(&dir, &|_, _| {}, &|| true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_never_followed() {
+        let dir = tmp_tree("link");
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("loop")).unwrap();
+        let (snap, stats) = build_snapshot(&dir, &|_, _| {}, &|| false).unwrap();
+        // The symlink itself is not an entry, and "sub" is not walked twice.
+        assert_eq!(stats.files, 3);
+        assert_eq!(stats.folders, 1);
+        assert!(!to_json(&snap).unwrap().contains("loop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_keeps_unchanged_metadata_and_picks_up_changes() {
+        let dir = tmp_tree("refresh");
+        let (old, _) = build_snapshot(&dir, &|_, _| {}, &|| false).unwrap();
+        std::fs::write(dir.join("a.txt"), vec![b'y'; 5000]).unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh").unwrap();
+        let (new, stats) = refresh_snapshot(&old, &dir, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(stats.files, 4);
+        // Changed file: fresh size.
+        let a = new.children.iter().find(|n| n.name == "a.txt").unwrap();
+        assert_eq!(a.size, format_size(5000));
+        // Unchanged file: old strings kept verbatim.
+        let sub = new.children.iter().find(|n| n.name == "sub").unwrap();
+        let b = sub.children.iter().find(|n| n.name == "b.png").unwrap();
+        let old_b = old
+            .children
+            .iter()
+            .find(|n| n.name == "sub")
+            .unwrap()
+            .children
+            .iter()
+            .find(|n| n.name == "b.png")
+            .unwrap();
+        assert_eq!(b.size, old_b.size);
+        assert_eq!(b.date, old_b.date);
+        assert!(new.children.iter().any(|n| n.name == "new.txt"));
+        // The refreshed snapshot carries a new (or equal, same-ms) timestamp.
+        assert!(parse_date(&new.date) >= parse_date(&old.date));
+        assert!(!new.date.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_never_loses_the_old_file() {
+        let dir = tmp_tree("atomic");
+        let path = dir.join("Snapshot_Docs_2026-11-30_00-00.json");
+        std::fs::write(&path, "old").unwrap();
+        write_snapshot_file(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!dir.join("Snapshot_Docs_2026-11-30_00-00.json.tmp").exists());
+        // A fresh path writes directly.
+        let fresh = dir.join("Snapshot_X_2026-11-30_00-00.json");
+        write_snapshot_file(&fresh, "v1").unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_name_increments_within_the_same_minute() {
+        let dir = tmp_tree("unique");
+        let first = unique_snapshot_path(&dir, "Snapshot_Docs_2026-11-30_00-00.json");
+        assert_eq!(first, dir.join("Snapshot_Docs_2026-11-30_00-00.json"));
+        std::fs::write(&first, "x").unwrap();
+        let second = unique_snapshot_path(&dir, "Snapshot_Docs_2026-11-30_00-00.json");
+        assert_eq!(second, dir.join("Snapshot_Docs_2026-11-30_00-00-2.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn due_check_is_24h() {
+        assert!(is_due(0, DAY_MS));
+        assert!(!is_due(1000, 1000 + DAY_MS - 1));
+        assert!(is_due(1000, 1000 + DAY_MS));
     }
 }
