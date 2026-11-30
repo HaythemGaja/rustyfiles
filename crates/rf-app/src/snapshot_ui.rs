@@ -206,7 +206,8 @@ impl FolderView {
     /// The banner's "Karşılaştır…": pick a second snapshot of the same folder
     /// and show what changed since this one. Both providers are keyed by
     /// relative path, so the two files may have different names/dates.
-    pub(crate) fn compare_snapshot(&mut self, cx: &mut Context<Self>) {        let Some((name, file, root, _)) = self.snapshot_info() else { return };
+    pub(crate) fn compare_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some((name, file, root, _)) = self.snapshot_info() else { return };
         let Some(old) = self.snapshot_cached(&file, root.as_deref()) else { return };
         let (send, receive) = futures::channel::oneshot::channel();
         let (title, files, json) = (t!("Karşılaştırılacak anlık görüntüyü seçin"), t!("Anlık görüntü dosyaları"), t!("JSON dosyaları"));
@@ -466,7 +467,7 @@ pub(crate) fn schedule_daily_updates(cx: &mut gpui::App) {
     cx.spawn(async move |cx| loop {
         // Cheap reads on the UI thread: enabled? anything linked?
         // anything else running? anything due?
-        let plan = match cx.update(|cx| {
+        let plan = cx.update(|cx| {
             let s = cx.global::<crate::settings::Settings>();
             if !s.snapshot_daily_update || s.snapshot_links.is_empty() {
                 return None;
@@ -482,10 +483,7 @@ pub(crate) fn schedule_daily_updates(cx: &mut gpui::App) {
                 return None;
             }
             Some((now, due))
-        }) {
-            Ok(p) => p,
-            Err(_) => break, // the app is gone; stop the loop
-        };
+        });
         let Some((now, due)) = plan else {
             cx.background_executor().timer(std::time::Duration::from_secs(3600)).await;
             continue;
