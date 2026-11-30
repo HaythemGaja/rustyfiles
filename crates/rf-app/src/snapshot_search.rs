@@ -187,7 +187,7 @@ impl Render for SnapshotSearch {
                 .child(if self.query.read(cx).value().trim().is_empty() { t!("Aramak için yukarıya yazın.").to_string() } else { t!("Sonuç bulunamadı.").to_string() })
                 .into_any_element()
         } else {
-            let mut list = v_flex().flex_1().min_h_0().overflow_y_scroll().p_1();
+            let mut list = v_flex().id("ss-list").flex_1().min_h_0().overflow_y_scroll().p_1();
             for (i, h) in self.hits.iter().enumerate() {
                 let sel = self.selected == Some(i);
                 let snap_label = format!("{} — {}", h.snap_name, h.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
