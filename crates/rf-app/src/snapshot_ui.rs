@@ -146,11 +146,67 @@ impl FolderView {
         self.navigate(Location::Snapshot { name, file, root: None, dir }, cx);
     }
 
+    /// The banner's "HTML olarak dışa aktar…": save this snapshot as
+    /// one self-contained HTML page (browsable tree, sizes/dates, no
+    /// live file access) that can be opened in a browser or sent to
+    /// someone. The JSON is re-read and rendered off the UI thread.
+    pub(crate) fn export_snapshot_html(&mut self, cx: &mut Context<Self>) {
+        let Some((name, file, _, _)) = self.snapshot_info() else { return };
+        let (send, receive) = futures::channel::oneshot::channel();
+        let title = t!("Anlık görüntüyü HTML olarak kaydet");
+        let files = t!("HTML dosyaları");
+        let clean: String = name
+            .chars()
+            .map(|c| {
+                if "<>:\"/\\|?*".contains(c) || (c as u32) < 32 {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let default_name = format!("Snapshot_{clean}.html");
+        rf_win::sta::run(move |owner| {
+            let _ = send.send(rf_win::dialogs::pick(
+                owner,
+                title,
+                rf_win::dialogs::Pick::Save { filters: &[(files, "*.html")], default_name: &default_name },
+            ));
+        });
+        let me = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Some(dest)) = receive.await else { return };
+            let computed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+                    let snap = rf_core::snapshot::Snapshot::parse(&text).map_err(|e| e.to_string())?;
+                    let html = rf_core::snapshot::to_html(&snap);
+                    std::fs::write(&dest, html).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(dest)
+                })
+                .await;
+            match computed {
+                Ok(dest) => {
+                    let _ = me.update(cx, |_, cx| {
+                        let saved = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        crate::status_center::start(cx, format!("{}: {saved}", t!("HTML olarak kaydedildi")), move |_| Ok(true));
+                    });
+                }
+                Err(why) => {
+                    let _ = me.update(cx, |_, cx| {
+                        crate::status_center::start(cx, t!("HTML olarak kaydedilemedi").to_string(), move |_| Err(anyhow::anyhow!(why)));
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The banner's "Karşılaştır…": pick a second snapshot of the same folder
     /// and show what changed since this one. Both providers are keyed by
     /// relative path, so the two files may have different names/dates.
-    pub(crate) fn compare_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some((name, file, root, _)) = self.snapshot_info() else { return };
+    pub(crate) fn compare_snapshot(&mut self, cx: &mut Context<Self>) {        let Some((name, file, root, _)) = self.snapshot_info() else { return };
         let Some(old) = self.snapshot_cached(&file, root.as_deref()) else { return };
         let (send, receive) = futures::channel::oneshot::channel();
         let (title, files, json) = (t!("Karşılaştırılacak anlık görüntüyü seçin"), t!("Anlık görüntü dosyaları"), t!("JSON dosyaları"));
@@ -239,6 +295,7 @@ impl FolderView {
                 .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(text))
                 .child(btn("snap-map", map_label, map_icon, map_fn))
                 .child(btn("snap-compare", t!("Karşılaştır…"), L::GitCompareArrows, FolderView::compare_snapshot))
+                .child(btn("snap-export", t!("HTML olarak dışa aktar…"), L::Share2, FolderView::export_snapshot_html))
                 .into_any_element(),
         )
     }

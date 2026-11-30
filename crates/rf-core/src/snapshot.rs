@@ -1532,3 +1532,154 @@ mod create_tests {
         assert!(is_due(1000, 1000 + DAY_MS));
     }
 }
+
+// --- Export as a self-contained HTML page --------------------------------
+// A snapshot as one small HTML file that can be opened in any browser
+// or sent to someone: a browsable tree (collapsible folders, no
+// JavaScript at all), sizes and dates, and the snapshot's own counts.
+// No live file access — the page holds only the recorded names, sizes
+// and dates, never real paths (the stored `fullPath` values are
+// relative to the snapshot root, with no drive letter).
+
+/// Escape text for HTML (`<script>` in a file name must stay text).
+fn esc_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn count_nodes(nodes: &[SnapshotNode], files: &mut usize, folders: &mut usize, bytes: &mut u64) {
+    for n in nodes {
+        if n.is_dir() {
+            *folders += 1;
+            count_nodes(&n.children, files, folders, bytes);
+        } else {
+            *files += 1;
+            *bytes += parse_size(&n.size);
+        }
+    }
+}
+
+fn totals_line(files: usize, folders: usize, bytes: u64) -> String {
+    let mut s = format!("{files} files · {folders} folders");
+    let size = format_size(bytes);
+    if !size.is_empty() {
+        s.push_str(&format!(" · {size}"));
+    }
+    s
+}
+
+fn render_nodes(nodes: &[SnapshotNode], out: &mut String) {
+    for n in nodes {
+        let name = esc_html(&n.name);
+        if n.is_dir() {
+            let mut files = 0usize;
+            let mut folders = 0usize;
+            let mut bytes = 0u64;
+            count_nodes(&n.children, &mut files, &mut folders, &mut bytes);
+            out.push_str("<li><details><summary>");
+            out.push_str(&name);
+            out.push_str(" <span class=\"meta\">");
+            out.push_str(&totals_line(files, folders, bytes));
+            out.push_str("</span></summary><ul>");
+            render_nodes(&n.children, out);
+            out.push_str("</ul></details></li>");
+        } else {
+            out.push_str("<li><span class=\"file\">");
+            out.push_str(&name);
+            out.push_str("</span> <span class=\"meta\">");
+            let size = esc_html(&n.size);
+            let date = esc_html(&n.date);
+            if !size.is_empty() {
+                out.push_str(&size);
+            }
+            if !date.is_empty() {
+                if !size.is_empty() {
+                    out.push_str(" · ");
+                }
+                out.push_str(&date);
+            }
+            out.push_str("</span></li>");
+        }
+    }
+}
+
+/// The whole snapshot as one self-contained HTML page.
+pub fn to_html(snap: &Snapshot) -> String {
+    let mut files = 0usize;
+    let mut folders = 0usize;
+    let mut bytes = 0u64;
+    count_nodes(&snap.children, &mut files, &mut folders, &mut bytes);
+    let mut out = String::new();
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Snapshot: ");
+    out.push_str(&esc_html(&snap.name));
+    out.push_str("</title>\n<style>body{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#222}h1{font-size:20px}ul{list-style:none;padding-left:18px}li{margin:2px 0}summary{cursor:pointer;font-weight:600}.meta{color:#666;font-size:12px}.file{font-weight:400}.note{color:#666;font-size:12px;margin-top:16px}</style>\n</head>\n<body>\n<h1>Snapshot: ");
+    out.push_str(&esc_html(&snap.name));
+    out.push_str("</h1>\n<p>");
+    out.push_str(&totals_line(files, folders, bytes));
+    if !snap.date.is_empty() {
+        out.push_str(" · taken ");
+        out.push_str(&esc_html(&snap.date));
+    }
+    out.push_str("</p>\n<ul>");
+    render_nodes(&snap.children, &mut out);
+    out.push_str("</ul>\n<p class=\"note\">Exported from RustyFiles. This page holds only the recorded names, sizes and dates — it cannot open the original files.</p>\n</body>\n</html>\n");
+    out
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{"name":"Docs","isSnapshot":true,"date":"2026-11-28T10:00:00.000Z","fullPath":"Docs","children":[
+        {"name":"a.txt","type":"document","size":"1.2 KB","date":"11/28/2026","fullPath":"Docs\\a.txt"},
+        {"name":"sub","type":"folder","fullPath":"Docs\\sub","children":[
+            {"name":"b.png","type":"image","size":"2 MB","date":"11/27/2026","fullPath":"Docs\\sub\\b.png"}]}]}"#;
+
+    #[test]
+    fn html_lists_the_tree_with_counts_and_no_scripts() {
+        let snap = Snapshot::parse(SAMPLE).unwrap();
+        let html = to_html(&snap);
+        assert!(html.contains("<title>Snapshot: Docs</title>"));
+        assert!(html.contains("2 files"));
+        assert!(html.contains("1 folders"));
+        assert!(html.contains("a.txt"));
+        assert!(html.contains("1.2 KB"));
+        assert!(html.contains("11/28/2026"));
+        assert!(html.contains("b.png"));
+        assert!(html.contains("<details>"));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+    }
+
+    #[test]
+    fn html_escapes_hostile_names() {
+        let snap = Snapshot::parse(
+            r#"{"name":"X<script>","isSnapshot":true,"fullPath":"X","children":[
+            {"name":"<img src=x onerror=alert(1)>","type":"file","size":"","date":"","fullPath":"X\\evil"}]}"#,
+        )
+        .unwrap();
+        let html = to_html(&snap);
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn html_of_an_empty_snapshot() {
+        let snap = Snapshot::parse(r#"{"name":"Empty","isSnapshot":true,"fullPath":"Empty","children":[]}"#).unwrap();
+        let html = to_html(&snap);
+        assert!(html.contains("0 files"));
+        assert!(html.contains("Snapshot: Empty"));
+    }
+}
