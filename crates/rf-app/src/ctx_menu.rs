@@ -82,7 +82,11 @@ impl FolderView {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
             GetKeyState(VK_SHIFT.0 as i32) < 0
         };
-        if shift || cx.global::<crate::settings::Settings>().menu.always_classic {
+        // Snapshot entries never go to the classic menu: its Delete / Rename verbs would
+        // act on the real files behind a mapped snapshot (or on virtual paths that do
+        // not exist when detached). The fluent menu below leaves those rows out.
+        let snapshot_sel = !background && self.selection_has_snapshot();
+        if (shift || cx.global::<crate::settings::Settings>().menu.always_classic) && !snapshot_sel {
             // power users: the full classic Explorer menu (extended verbs); or always, by the setting
             self.show_native_menu(background, cx);
             return;
@@ -185,6 +189,15 @@ impl FolderView {
                 Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))),
             ];
         }
+        // Snapshot entries are historical: no cut, rename, delete or share — only
+        // opening (mapped files) and copying the path. The guard lives in the
+        // operations too; the menu just does not offer what cannot run.
+        if self.selection_has_snapshot() {
+            return vec![
+                Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
+                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))),
+            ];
+        }
         vec![
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))),
             Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
@@ -217,6 +230,9 @@ impl FolderView {
         // (a shortcut, running as administrator, compressing, tags, the Shelf, the terminal...), and the few that make sense take an
         // extracted copy first (the desktop background, installing a font). Copying out, dragging out, renaming and deleting inside work.
         let in_archive = items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists());
+        // Members of a snapshot (an imported `Snapshot_*.json`) are historical too, and
+        // read-only on top of it: the rows that would change or run them are left out.
+        let snapshot_sel = self.selection_has_snapshot();
         let mut v: Vec<Item> = Vec::new();
 
         let open_icon = if explorer_theme {
@@ -261,7 +277,7 @@ impl FolderView {
                 })));
             }
         }
-        if has_files {
+        if has_files && !snapshot_sel {
             let icon = icon(L::LayoutGrid);
             v.push(Item::Sub {
                 label: t!("Şununla aç").into(),
@@ -270,7 +286,7 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
+        if explorer_theme && !snapshot_sel && rf_win::clipboard::can_paste() {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -281,7 +297,7 @@ impl FolderView {
             );
         }
         // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
-        if send_to_fits(items, cx) {
+        if send_to_fits(items, cx) && !snapshot_sel {
             v.push(Item::Sub { label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
         }
         if self.is_search() && items.len() == 1 {
@@ -297,7 +313,7 @@ impl FolderView {
         if mp.copy_path {
             v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
         }
-        if !in_archive {
+        if !in_archive && !snapshot_sel {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+Alt+D"));
             // which programs hold these open (the reason a delete or a move says another program uses a file)
             let held = items.to_vec();
@@ -305,32 +321,39 @@ impl FolderView {
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
             v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint("Shift+Del"));
         }
-        if mp.create_shortcut && !in_archive {
+        if mp.create_shortcut && !in_archive && !snapshot_sel {
             let link_items = items.to_vec();
             v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
         }
-        if !self.is_search() && !in_archive {
+        if !self.is_search() && !in_archive && !snapshot_sel {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
-        if single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_ftp(&target_dir) {
+        if single_dir && !snapshot_sel && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_ftp(&target_dir) {
             let d = target_dir.clone();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
+            // Gallery + duplicate finder: the HTML explorer's views, on a real folder.
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Galeri olarak aç"), icon(L::Image), act(me, move |v, _, cx| v.navigate(Location::Gallery(d.clone()), cx))));
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Yinelenenleri bul…"), icon(L::Files), act(me, move |_, _, cx| {
+                cx.emit(FolderEvent::FindDuplicates(d.clone()))
+            })));
         }
-        if single_dir && mp.pin {
+        if single_dir && mp.pin && !snapshot_sel {
             let d = target_dir.clone();
             v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
         }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
-        if single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
+        if single_dir && !snapshot_sel && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();
             let listed = cx.global::<crate::settings::Settings>().drive_places.contains(&d);
             let label = if listed { t!("Sürücüler bölümünden kaldır") } else { t!("Sürücüler bölümüne ekle") };
             v.push(Item::action(label, icon(L::HardDrive), move |_, cx| crate::places::toggle_drive_place(d.clone(), cx)));
         }
-        if single_dir && crate::archive_view::split(&target_dir).is_none() {
+        if single_dir && !snapshot_sel && crate::archive_view::split(&target_dir).is_none() {
             let d = target_dir.clone();
             let label = match crate::aliases::name_of(&d) {
                 Some(n) => format!("{} (@{n})…", t!("Takma adı düzenle")),
@@ -339,7 +362,7 @@ impl FolderView {
             v.push(Item::action(label, icon(L::AtSign), move |w, cx| crate::aliases::edit_dialog(d.clone(), w, cx)));
         }
         // leave a folder (a build output, a huge cache) out of the search index
-        if single_dir && cx.global::<crate::settings::Settings>().name_index && crate::archive_view::split(&target_dir).is_none() {
+        if single_dir && !snapshot_sel && cx.global::<crate::settings::Settings>().name_index && crate::archive_view::split(&target_dir).is_none() {
             let key = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
             let out = cx.global::<crate::settings::Settings>().index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&key));
             v.push(
@@ -356,17 +379,17 @@ impl FolderView {
                 .checked(out),
             );
         }
-        if single_dir && show_flatten && !in_archive {
+        if single_dir && show_flatten && !in_archive && !snapshot_sel {
             let d = target_dir.clone();
             v.push(Item::action(t!("Klasörü düzleştir"), icon(L::FolderTree), act(me, move |v, w, cx| v.flatten_folder(d.clone(), w, cx))));
         }
         // type-specific actions (Files: rotate, set as background, install font, run as administrator)
         let type_from = v.len();
-        if !items.is_empty() && items.iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()) {
+        if !snapshot_sel && !items.is_empty() && items.iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()) {
             v.push(Item::action(t!("Sağa döndür"), icon(L::RotateCw), act(me, |v, w, cx| v.rotate_selection(true, w, cx))));
             v.push(Item::action(t!("Sola döndür"), icon(L::RotateCcw), act(me, |v, w, cx| v.rotate_selection(false, w, cx))));
         }
-        if items.len() == 1 {
+        if items.len() == 1 && !snapshot_sel {
             let p = items[0].clone();
             if rf_win::fileactions::is_image(&p) {
                 v.push(Item::action(t!("Masaüstü arka planı yap"), icon(L::Monitor), move |_, _| {
@@ -420,7 +443,7 @@ impl FolderView {
                 }));
             }
         }
-        if !items.is_empty() && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
+        if !items.is_empty() && !snapshot_sel && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
             let fonts = items.to_vec();
             v.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
                 let fonts = fonts.clone();
@@ -444,7 +467,7 @@ impl FolderView {
         let zip_items = items.to_vec();
         let z7_items = items.to_vec();
         let dlg_items = items.to_vec();
-        if mp.compress && !in_archive {
+        if mp.compress && !in_archive && !snapshot_sel {
             let compress_icon = icon(L::Archive);
             let quick = cx.global::<crate::settings::Settings>().quick_compress;
             let quick_items = items.to_vec();
@@ -544,11 +567,13 @@ impl FolderView {
         if !in_archive && crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
-        if items.len() > 1 && !self.is_search() && !in_archive {
+        if items.len() > 1 && !self.is_search() && !in_archive && !snapshot_sel {
             let b = items.to_vec();
             v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
+            let b = items.to_vec();
+            v.push(Item::action(t!("Toplu işlemler…"), icon(L::Layers), act(me, move |_, _, cx| cx.emit(FolderEvent::BatchOps(b.clone())))));
         }
-        if self.dual && !in_archive {
+        if self.dual && !in_archive && !snapshot_sel {
             let (c, m) = (items.to_vec(), items.to_vec());
             v.push(Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone())))).hint("Shift+F5"));
             v.push(Item::action(t!("Diğer panele taşı"), icon(L::MoveRight), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))).hint("Shift+F6"));
@@ -592,6 +617,8 @@ impl FolderView {
         group_menu.extend(self.property_group_items(me, cx));
         v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
         v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
+        // An HTML-explorer snapshot, browsed as a read-only virtual folder (detached by default).
+        v.push(Item::action(t!("Anlık görüntü aç…"), icon(L::Camera), act(me, |v, _, cx| crate::snapshot_ui::import_snapshot(v, cx))));
         if cx.global::<crate::settings::Settings>().menu.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, !self.selected.is_empty())));
         }
@@ -656,6 +683,9 @@ impl FolderView {
 
     /// F2 from the menu: bulk rename for several items, inline for one.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot_read_only(cx) {
+            return;
+        }
         if self.selection_paths().len() > 1 {
             cx.emit(FolderEvent::BulkRename(self.selection_paths()));
         } else {

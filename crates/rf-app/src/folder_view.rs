@@ -345,6 +345,12 @@ pub enum FolderEvent {
     Escape,
     /// Browsing into a protected archive: (archive, the given password was wrong).
     NeedPassword(PathBuf, bool),
+    /// Snapshot compare: show what changed between two snapshots of one folder.
+    ShowSnapshotDiff { old_name: String, new_name: String, diff: rf_core::snapshot::SnapshotDiff },
+    /// Duplicate finder: scan this folder (recursive) for identical files.
+    FindDuplicates(PathBuf),
+    /// Batch operations on the selection: copy / move / delete / ZIP with preview.
+    BatchOps(Vec<PathBuf>),
     /// Open/Save dialog: files were opened (double click, Enter): they are the answer.
     Picked(Vec<PathBuf>),
     /// Settings → "Typing filters this folder": a letter typed in the list opens the filter bar with it (issue 106).
@@ -584,6 +590,8 @@ enum Msg {
     View(View),
     /// Search hits: entries plus their parent folders.
     Hits(Vec<Entry>, Vec<Arc<std::path::Path>>),
+    /// Snapshot listing: entries plus their paths in the snapshot (aligned with the entries).
+    Snapshot(Vec<Entry>, Vec<PathBuf>),
     /// Shell folder items (a phone, Network…): entries plus what the shell knows about each.
     Shell(Vec<Entry>, Vec<rf_win::shellfolder::ShellChild>),
     /// The shell's own name for the folder being listed.
@@ -751,6 +759,14 @@ pub struct FolderView {
     pub(crate) entries: Vec<Entry>,
     /// Search mode only: parent folder of each entry (aligned with `entries`).
     parents: Vec<Arc<std::path::Path>>,
+    /// Snapshot mode only: the entry's path in the snapshot (real when mapped, virtual
+    /// `snapshot://…` when detached), aligned with `entries`. `path_of` reads it; the
+    /// entries' own names alone cannot rebuild it.
+    pub(crate) snapshot_paths: Vec<PathBuf>,
+    /// The imported snapshot this tab browses, when it does: (JSON file, mapped root,
+    /// provider). One provider is cached so walking between its folders does not
+    /// re-parse the file; a different file or root re-parses.
+    pub(crate) snapshot_cache: Option<(PathBuf, Option<PathBuf>, Arc<rf_core::snapshot::SnapshotProvider>)>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
     pub(crate) shell_items: Vec<rf_win::shellfolder::ShellChild>,
     /// Shell folders only: the shell's name for the folder (when the location carries none).
@@ -1021,6 +1037,8 @@ impl FolderView {
             entries_gen: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
+            snapshot_paths: Vec::new(),
+            snapshot_cache: None,
             shell_items: Vec::new(),
             shell_title: None,
             shell_trail: Vec::new(),
@@ -1178,6 +1196,8 @@ impl FolderView {
             Location::Shell { .. } => L::Usb,
             Location::DiskUsage(_) => L::ChartPie,
             Location::Downloads => L::ArrowDownToLine,
+            Location::Snapshot { .. } => L::Camera,
+            Location::Gallery(_) => L::Image,
             Location::Path(p) if rf_win::network::server_root(p).is_some() => L::Server,
             // the archive itself or a folder inside it (name check only: no disk access here, not even for a `.001` name)
             Location::Path(p) if crate::archive_view::is_browsable_path_by_name(p) => L::FileArchive,
@@ -1812,6 +1832,7 @@ impl FolderView {
             self.entries.clear();
             self.entries_gen += 1;
             self.parents.clear();
+            self.snapshot_paths.clear();
             self.shell_items.clear();
             self.shell_title = None;
             self.shell_trail.clear();
@@ -1965,6 +1986,104 @@ impl FolderView {
                 let _ = tx.unbounded_send(Msg::Hits(es, ps));
                 let _ = tx.unbounded_send(Msg::Done(Ok(n)));
             });
+            self._load_task = Some(cx.spawn(async move |this, cx| {
+                let mut msgs = Vec::new();
+                while let Some(m) = rx.next().await {
+                    msgs.push(m);
+                }
+                let _ = this.update(cx, |v, cx| v.apply(generation, msgs, cx));
+            }));
+            cx.notify();
+            return;
+        }
+        if let Location::Snapshot { file, root, dir, .. } = self.location().clone() {
+            self.loading = true;
+            self.load_started = Instant::now();
+            let generation = self.generation;
+            // The provider is parsed on the UI thread only when the file or the root changed:
+            // a snapshot JSON is a few MB at most and serde parses it in milliseconds, and
+            // the listing itself is then served from memory, never from the disk. Walking
+            // between the snapshot's folders reuses the cached provider.
+            let provider = match self.snapshot_cached(&file, root.as_deref()) {
+                Some(p) => Some(p),
+                None => match std::fs::read_to_string(&file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| {
+                        rf_core::snapshot::SnapshotProvider::from_json(&json, root.as_deref()).map_err(|e| e.to_string())
+                    }) {
+                    Ok(p) => {
+                        let p = Arc::new(p);
+                        self.snapshot_cache = Some((file.clone(), root.clone(), p.clone()));
+                        Some(p)
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("{}: {e}", t!("Anlık görüntü açılamadı")));
+                        None
+                    }
+                },
+            };
+            if let Some(provider) = provider {
+                // The provider's `dropped` count (nodes below the depth cap) is shown in the
+                // banner, not here: the listing itself is the direct children of `dir`.
+                let (entries, paths): (Vec<Entry>, Vec<PathBuf>) =
+                    provider.list(&dir).iter().map(|se| (se.entry.clone().mark_snapshot(), se.path().to_path_buf())).unzip();
+                let n = entries.len();
+                self.apply(generation, vec![Msg::Snapshot(entries, paths), Msg::Done(Ok(n))], cx);
+            } else {
+                self.loading = false;
+            }
+            cx.notify();
+            return;
+        }
+        if let Location::Gallery(root) = self.location().clone() {
+            self.loading = true;
+            self.load_started = Instant::now();
+            let generation = self.generation;
+            let cancel = self.cancel.clone();
+            let (tx, mut rx) = mpsc::unbounded::<Msg>();
+            std::thread::Builder::new()
+                .name("rf-gallery".into())
+                .spawn(move || {
+                    // Pictures and videos only, by the same extension categories the file list
+                    // uses for its type icons; reparse points are never followed.
+                    let media = |e: &Entry| {
+                        matches!(
+                            crate::icons::category_for_ext(&e.ext),
+                            crate::icons::Category::Image | crate::icons::Category::Video
+                        )
+                    };
+                    let (files, _skipped) =
+                        rf_win::walkfiles::collect_files(&root, true, Some(&media), &|| cancel.load(Ordering::Relaxed));
+                    let mut sent = 0usize;
+                    for chunk in files.chunks(512) {
+                        use std::os::windows::fs::MetadataExt;
+                        let mut es = Vec::with_capacity(chunk.len());
+                        let mut ps: Vec<Arc<std::path::Path>> = Vec::with_capacity(chunk.len());
+                        for p in chunk {
+                            let Ok(m) = std::fs::metadata(p) else { continue };
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let ms = |t: std::io::Result<std::time::SystemTime>| {
+                                t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+                            };
+                            es.push(Entry::new(
+                                &name,
+                                rf_core::EntryKind::File,
+                                m.len(),
+                                ms(m.modified()),
+                                ms(m.created()),
+                                m.file_attributes(),
+                            ));
+                            ps.push(p.parent().unwrap_or(p).into());
+                        }
+                        sent += es.len();
+                        let _ = tx.unbounded_send(Msg::Hits(es, ps));
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    let _ = tx.unbounded_send(Msg::Done(Ok(sent)));
+                })
+                .ok();
             self._load_task = Some(cx.spawn(async move |this, cx| {
                 let mut msgs = Vec::new();
                 while let Some(m) = rx.next().await {
@@ -2271,6 +2390,11 @@ impl FolderView {
                     self.entries.extend(es);
                     self.entries_gen += 1;
                     self.parents.extend(ps);
+                }
+                Msg::Snapshot(es, ps) => {
+                    self.entries.extend(es);
+                    self.entries_gen += 1;
+                    self.snapshot_paths.extend(ps);
                 }
                 Msg::Shell(es, items) => {
                     self.entries.extend(es);
@@ -4534,6 +4658,43 @@ impl FolderView {
         matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. })
     }
 
+    /// True while this tab browses an imported snapshot (historical, read-only).
+    pub fn is_snapshot_location(&self) -> bool {
+        matches!(self.location(), Location::Snapshot { .. })
+    }
+
+    /// True when any selected entry comes from a snapshot: destructive operations
+    /// (Delete / Rename / Move / Cut / Duplicate) are disabled for the selection.
+    /// The check is on the entries, not the location: a snapshot is browsed only
+    /// through its own location, but the entries carry the flag wherever they go.
+    pub fn selection_has_snapshot(&self) -> bool {
+        self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.is_snapshot()))
+    }
+
+    /// True when any selected entry is from a DETACHED snapshot (its path is virtual
+    /// `snapshot://…`): not even a copy of the file can work, there is no file.
+    pub fn selection_has_virtual(&self) -> bool {
+        self.selected.iter().any(|&i| {
+            self.entries.get(i as usize).is_some_and(|e| e.is_snapshot())
+                && self.snapshot_paths.get(i as usize).is_some_and(|p| rf_core::snapshot::is_virtual_path(p))
+        })
+    }
+
+    /// The cached provider for this snapshot file + root, if it is the one cached.
+    /// The provider is (re)parsed by the snapshot load branch; this only reads it.
+    pub(crate) fn snapshot_cached(&self, file: &Path, root: Option<&Path>) -> Option<Arc<rf_core::snapshot::SnapshotProvider>> {
+        let (f, r, p) = self.snapshot_cache.as_ref()?;
+        (f == file && r.as_deref() == root).then(|| p.clone())
+    }
+
+    /// The snapshot location's own data, for the banner and the compare flow.
+    pub(crate) fn snapshot_info(&self) -> Option<(String, PathBuf, Option<PathBuf>, PathBuf)> {
+        match self.location() {
+            Location::Snapshot { name, file, root, dir } => Some((name.clone(), file.clone(), root.clone(), dir.clone())),
+            _ => None,
+        }
+    }
+
     /// Folder containing entry `ei` (differs per entry in search results).
     pub(crate) fn parent_of(&self, ei: u32) -> Option<&std::path::Path> {
         if matches!(self.location(), Location::Shell { .. }) {
@@ -4549,6 +4710,11 @@ impl FolderView {
         if matches!(self.location(), Location::Shell { .. }) {
             // only items that are real files have a path; a phone's items have none
             return self.shell_items.get(ei as usize)?.fs_path.clone();
+        }
+        // Snapshot entries carry their own path (real when mapped, virtual when detached):
+        // the location has no path of its own, so `parent_of` cannot build one.
+        if self.is_snapshot_location() {
+            return self.snapshot_paths.get(ei as usize).cloned();
         }
         Some(self.parent_of(ei)?.join(&*self.entries.get(ei as usize)?.name))
     }
@@ -4765,6 +4931,10 @@ impl FolderView {
 
     fn open_entry(&mut self, ei: u32, cx: &mut Context<Self>) {
         if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, cx) {
+            return;
+        }
+        if self.is_snapshot_location() {
+            self.open_snapshot_entry(ei, cx);
             return;
         }
         let Some(path) = self.path_of(ei) else { return };
@@ -5847,6 +6017,7 @@ impl FolderView {
             .relative()
             .child(width_probe)
             .children(header)
+            .children(self.snapshot_banner(p, cx))
             .child(
                 div()
                     .id("rows-bg")

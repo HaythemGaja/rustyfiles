@@ -186,10 +186,37 @@ impl FolderView {
         shell
     }
 
+    /// A destructive operation on snapshot entries: refused, and said so in the
+    /// Status Center. Mirrors `shell_read_only` for shell folders.
+    pub(crate) fn snapshot_read_only(&self, cx: &mut Context<Self>) -> bool {
+        if self.selection_has_snapshot() {
+            crate::status_center::start(cx, t!("Anlık görüntü salt okunur").to_string(), |_| {
+                Err(anyhow::anyhow!(t!(
+                    "Anlık görüntüdeki öğeler geçmişe aittir; silinemez, yeniden adlandırılamaz ya da taşınamaz."
+                )))
+            });
+            return true;
+        }
+        false
+    }
+
     pub fn copy_to_clipboard(&mut self, kind: Transfer, _window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.location(), rf_core::Location::Shell { .. }) {
             // items of a phone: copied out with the shell's engine; a cut deletes them from the device once they were pasted
             crate::shell_view::copy_items(cx, self.selection_shell(), kind == rf_win::fileops::Transfer::Move);
+            return;
+        }
+        // A cut moves snapshot entries: refused. A copy of a DETACHED entry has no file
+        // behind it at all: refused too (a copy of a mapped entry's real file is fine).
+        if kind == Transfer::Move && self.snapshot_read_only(cx) {
+            return;
+        }
+        if kind == Transfer::Copy && self.selection_has_virtual() {
+            crate::status_center::start(cx, t!("Dosya çevrimdışı").to_string(), |_| {
+                Err(anyhow::anyhow!(t!(
+                    "Bu dosya anlık görüntüde var ama diskte yok: sürücü bağlı değil ya da dosya silinmiş."
+                )))
+            });
             return;
         }
         let paths = self.selection_paths();
@@ -576,6 +603,9 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
+        if self.snapshot_read_only(cx) {
+            return;
+        }
         let Some(dir) = self.current_dir() else { return };
         if rf_win::ftp::is_ftp(&dir) || crate::archive_view::split(&dir).is_some() {
             return;
@@ -606,6 +636,14 @@ impl FolderView {
         if !self.dual || self.renaming.is_some() {
             return;
         }
+        // A move out of a snapshot is refused (like a cut); a copy of a mapped entry's
+        // real file is fine, a detached entry has no file to copy.
+        if kind == Transfer::Move && self.snapshot_read_only(cx) {
+            return;
+        }
+        if self.selection_has_virtual() {
+            return;
+        }
         if self.current_dir().is_some_and(|d| crate::archive_view::split(&d).is_some()) {
             return;
         }
@@ -617,6 +655,9 @@ impl FolderView {
 
     /// Deletes the selection, asking first per Settings → "Confirm before deleting".
     pub fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot_read_only(cx) {
+            return;
+        }
         if self.shell_dest().is_some() {
             self.delete_in_shell(window, cx);
             return;
@@ -1185,6 +1226,12 @@ impl FolderView {
 
     /// Starts an OLE drag of the selection (to Explorer, the desktop, another tab…).
     pub fn start_drag_out(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        // Detached snapshot entries have no file behind them: dragging their virtual
+        // paths out would hand other programs paths that do not exist. (Mapped
+        // entries are real files and drag out as copies, like any file.)
+        if self.selection_has_virtual() {
+            return;
+        }
         let items = self.selection_paths();
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR

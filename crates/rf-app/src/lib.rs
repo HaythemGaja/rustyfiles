@@ -60,6 +60,7 @@ mod settings_merge;
 mod shellless;
 pub mod shell;
 mod snip;
+mod snapshot_ui;
 mod shell_view;
 mod select_box;
 mod settings_view;
