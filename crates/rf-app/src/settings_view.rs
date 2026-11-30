@@ -2655,6 +2655,22 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Bağlı anlık görüntüler günde en fazla bir kez arka planda yenilenir; başarısız olursa eski dosya korunur.")),
         sw("snapshot-daily-update", p, s.snapshot_daily_update, |s, v| s.snapshot_daily_update = v),
     ));
+    // Where snapshots are saved, so the user can find them: the same
+    // folder the banner shows and the background menu opens.
+    let snaps_path = crate::snapshot_ui::snapshots_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    let snaps_desc = format!("{}: {snaps_path}", t!("Anlık görüntüler burada saklanır"));
+    v.push(card(
+        p,
+        L::FolderOpen,
+        t!("Anlık görüntü klasörü"),
+        Some(&snaps_desc),
+        button("snapshot-folder-open", p, t!("Klasörü aç"), move |_, _| {
+            if let Some(d) = crate::snapshot_ui::snapshots_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+            }
+        }),
+    ));
     v.push(card(
         p,
         L::HardDrive,

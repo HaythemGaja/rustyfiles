@@ -283,20 +283,42 @@ impl FolderView {
             Some(_) => (t!("Bağlantıyı kaldır"), L::Unlink, FolderView::unmap_snapshot),
             None => (t!("Klasöre bağla…"), L::Link, FolderView::remap_snapshot),
         };
-        Some(
-            h_flex()
-                .gap_2()
-                .items_center()
+        // Where snapshots are saved, so the location is visible, not a
+        // path the user has to guess: `<portable root>\data\snapshots\`,
+        // else `%APPDATA%\rustyfiles\snapshots\`.
+        let snaps_line = snapshots_dir().map(|d| {
+            div()
                 .px_3()
-                .py_2()
+                .pb_1()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(format!("{}: {}", t!("Anlık görüntüler"), d.display()))
+        });
+        let row = h_flex()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_2()
+            .child(Icon::new(L::Camera).size(px(14.)).text_color(p.text_secondary))
+            .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(text))
+            .child(btn("snap-map", map_label, map_icon, map_fn))
+            .child(btn("snap-compare", t!("Karşılaştır…"), L::GitCompareArrows, FolderView::compare_snapshot))
+            .child(btn("snap-export", t!("HTML olarak dışa aktar…"), L::Share2, FolderView::export_snapshot_html))
+            .child(btn("snap-folder", t!("Anlık görüntü klasörünü aç"), L::FolderOpen, crate::snapshot_ui::open_snapshots_folder));
+        // A linked snapshot also offers its live folder: one click
+        // shows the live listing once (the link is kept, so coming
+        // back shows the snapshot again).
+        let row = match root {
+            Some(_) => row.child(btn("snap-live", t!("Canlı klasörü göster"), L::Folder, crate::snapshot_ui::show_live_folder)),
+            None => row,
+        };
+        Some(
+            v_flex()
                 .bg(p.tile_bg)
                 .border_b_1()
                 .border_color(p.border)
-                .child(Icon::new(L::Camera).size(px(14.)).text_color(p.text_secondary))
-                .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(text))
-                .child(btn("snap-map", map_label, map_icon, map_fn))
-                .child(btn("snap-compare", t!("Karşılaştır…"), L::GitCompareArrows, FolderView::compare_snapshot))
-                .child(btn("snap-export", t!("HTML olarak dışa aktar…"), L::Share2, FolderView::export_snapshot_html))
+                .child(row)
+                .children(snaps_line)
                 .into_any_element(),
         )
     }
@@ -341,6 +363,41 @@ pub(crate) fn linked_snapshot(folder: &std::path::Path, cx: &gpui::App) -> Optio
         .iter()
         .find(|l| same_folder(&l.folder, folder) && l.file.is_file())
         .cloned()
+}
+
+/// The snapshot location for a folder with a remembered snapshot, so
+/// returning to the folder (same tab, another tab, after a restart)
+/// shows its snapshot again instead of the live folder. `None` when
+/// there is no remembered snapshot, the file is gone, or it no longer
+/// parses — then the live folder is shown, never an error. The name
+/// comes from the file itself (a few-MB JSON parses in milliseconds,
+/// as the load branch already does on a cache miss).
+pub(crate) fn snapshot_location_for_folder(folder: &std::path::Path, cx: &gpui::App) -> Option<Location> {
+    let link = linked_snapshot(folder, cx)?;
+    let text = std::fs::read_to_string(&link.file).ok()?;
+    let snap = rf_core::snapshot::Snapshot::parse(&text).ok()?;
+    Some(Location::Snapshot { name: snap.name, file: link.file, root: Some(folder.to_path_buf()), dir: folder.to_path_buf() })
+}
+
+/// The snapshot banner's "Show live folder": the linked folder's live
+/// listing, once — `load` consumes the flag, so leaving and coming
+/// back shows the snapshot again. The link itself is kept, so the
+/// daily updater and "Load snapshot" keep working.
+pub(crate) fn show_live_folder(view: &mut FolderView, cx: &mut Context<FolderView>) {
+    let Some((_, _, Some(root), _)) = view.snapshot_info() else { return };
+    view.show_live_once = true;
+    view.navigate(Location::Path(root), cx);
+}
+
+/// Open the folder snapshots are saved in, as a live listing in the
+/// app: `<portable root>\data\snapshots\`, else
+/// `%APPDATA%\rustyfiles\snapshots\`. Used by the banner and the
+/// background menu, so the location is one click away instead of a
+/// path the user has to guess.
+pub(crate) fn open_snapshots_folder(view: &mut FolderView, cx: &mut Context<FolderView>) {
+    let Some(dir) = snapshots_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    view.navigate(Location::Path(dir), cx);
 }
 
 /// Read + parse a snapshot file off the UI thread, then browse it
@@ -413,7 +470,11 @@ pub(crate) fn create_snapshot(view: &mut FolderView, folder: std::path::PathBuf,
                 return;
             }
             let Some((folder, file, now)) = done.lock().unwrap().take() else { return };
+            // The completion note carries the full saved path, so the
+            // user can see where the snapshot went without guessing.
+            let saved = format!("{}: {}", t!("Anlık görüntü kaydedildi"), file.display());
             crate::settings::update(cx, |s| remember_link(&mut s.snapshot_links, folder, file, now));
+            crate::status_center::start(cx, saved, move |_| Ok(true));
         })),
     );
 }

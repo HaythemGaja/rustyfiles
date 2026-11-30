@@ -2303,6 +2303,13 @@ pub const EN: &[(&str, &str)] = &[
     ("Simgeler büyürken ve sürüklenip bırakılınca yerine kayarken hedefini biraz geçip geri gelir, yay gibi.", "As the icons grow, and as a dragged icon slides into its place, they go a little past where they are going and spring back."),
     // HTML-explorer snapshot / duplicate finder / batch ops additions.
     ("Anlık görüntü", "Snapshot"),
+    ("Anlık görüntüler", "Snapshots"),
+    ("Anlık görüntü kaydedildi", "Snapshot saved"),
+    ("Anlık görüntü klasörünü aç", "Open snapshots folder"),
+    ("Anlık görüntü klasörü", "Snapshots folder"),
+    ("Anlık görüntüler burada saklanır", "Snapshots are saved here"),
+    ("Canlı klasörü göster", "Show live folder"),
+    ("Klasörü aç", "Open folder"),
     ("Anlık görüntü aç", "Open snapshot"),
     ("Anlık görüntü açılamadı", "Could not open the snapshot"),
     ("Anlık görüntü aç…", "Open snapshot…"),

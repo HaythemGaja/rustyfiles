@@ -769,6 +769,17 @@ pub struct FolderView {
     /// provider). One provider is cached so walking between its folders does not
     /// re-parse the file; a different file or root re-parses.
     pub(crate) snapshot_cache: Option<(PathBuf, Option<PathBuf>, Arc<rf_core::snapshot::SnapshotProvider>)>,
+    /// One-shot escape from the remembered-snapshot redirect (`load`):
+    /// the snapshot banner's "Show live folder" sets it, so the next
+    /// load of this folder shows the live listing once instead of its
+    /// snapshot. Cleared when consumed, so leaving and coming back
+    /// shows the snapshot again.
+    pub(crate) show_live_once: bool,
+    /// The folder currently shown live via `show_live_once`: F5 and
+    /// refreshes after file operations call `load()` again, and must
+    /// not consume the escape a second time and yank the user back to
+    /// the snapshot. Cleared when the tab leaves this folder.
+    live_folder: Option<PathBuf>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
     pub(crate) shell_items: Vec<rf_win::shellfolder::ShellChild>,
     /// Shell folders only: the shell's name for the folder (when the location carries none).
@@ -1041,6 +1052,8 @@ impl FolderView {
             parents: Vec::new(),
             snapshot_paths: Vec::new(),
             snapshot_cache: None,
+            show_live_once: false,
+            live_folder: None,
             shell_items: Vec::new(),
             shell_title: None,
             shell_trail: Vec::new(),
@@ -1199,6 +1212,7 @@ impl FolderView {
             Location::DiskUsage(_) => L::ChartPie,
             Location::Downloads => L::ArrowDownToLine,
             Location::Snapshot { .. } => L::Camera,
+            Location::SnapshotSearch { .. } => L::Search,
             Location::Gallery(_) => L::Image,
             Location::Path(p) if rf_win::network::server_root(p).is_some() => L::Server,
             // the archive itself or a folder inside it (name check only: no disk access here, not even for a `.001` name)
@@ -1696,6 +1710,33 @@ impl FolderView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        // A folder with a remembered snapshot re-opens as its snapshot:
+        // the link was stored but never consulted here, so leaving the
+        // folder and coming back (sidebar, address bar, Back, a new tab,
+        // a restart) always landed on the live folder and the snapshot
+        // had to be loaded again. `replace_current` swaps the `Path`
+        // entry in place, so Back still goes to the folder before it
+        // instead of a dead `Path` step that would redirect straight
+        // back. The banner's "Show live folder" sets `show_live_once`,
+        // so one live visit stays live — and `live_folder` keeps it
+        // live across F5 and refreshes after file operations, which
+        // call `load()` again without navigating anywhere. Leaving the
+        // folder clears it, so the next visit shows the snapshot again.
+        if matches!(self.location(), Location::Path(_)) {
+            if let Some(folder) = self.location().path().map(|p| p.to_path_buf()) {
+                if self.show_live_once {
+                    self.show_live_once = false;
+                    self.live_folder = Some(folder);
+                } else if self.live_folder.as_deref() == Some(folder.as_path()) {
+                    // already showing this folder live: a refresh, not a visit
+                } else {
+                    self.live_folder = None;
+                    if let Some(snap) = crate::snapshot_ui::snapshot_location_for_folder(&folder, cx) {
+                        self.history.replace_current(snap);
+                    }
+                }
+            }
+        }
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
         // every folder landed on (navigating, Back/Forward, a refresh) is remembered for the palette's folder search
@@ -2029,6 +2070,47 @@ impl FolderView {
                 // banner, not here: the listing itself is the direct children of `dir`.
                 let (entries, paths): (Vec<Entry>, Vec<PathBuf>) =
                     provider.list(&dir).iter().map(|se| (se.entry.clone().mark_snapshot(), se.path().to_path_buf())).unzip();
+                let n = entries.len();
+                self.apply(generation, vec![Msg::Snapshot(entries, paths), Msg::Done(Ok(n))], cx);
+            } else {
+                self.loading = false;
+            }
+            cx.notify();
+            return;
+        }
+        // Searching inside a loaded snapshot: the results are snapshot
+        // entries only, matched by name or relative path under the
+        // folder the search started in — never the live disk. (Before,
+        // a search from a snapshot fell through to `Location::Search`
+        // with an empty root, which searched every indexed drive.)
+        if let Location::SnapshotSearch { file, root, dir, query, .. } = self.location().clone() {
+            self.loading = true;
+            self.load_started = Instant::now();
+            let generation = self.generation;
+            let provider = match self.snapshot_cached(&file, root.as_deref()) {
+                Some(p) => Some(p),
+                None => match std::fs::read_to_string(&file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| {
+                        rf_core::snapshot::SnapshotProvider::from_json(&json, root.as_deref()).map_err(|e| e.to_string())
+                    }) {
+                    Ok(p) => {
+                        let p = Arc::new(p);
+                        self.snapshot_cache = Some((file.clone(), root.clone(), p.clone()));
+                        Some(p)
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("{}: {e}", t!("Anlık görüntü açılamadı")));
+                        None
+                    }
+                },
+            };
+            if let Some(provider) = provider {
+                let (entries, paths): (Vec<Entry>, Vec<PathBuf>) = provider
+                    .search_under(&query, &dir)
+                    .iter()
+                    .map(|se| (se.entry.clone().mark_snapshot(), se.path().to_path_buf()))
+                    .unzip();
                 let n = entries.len();
                 self.apply(generation, vec![Msg::Snapshot(entries, paths), Msg::Done(Ok(n))], cx);
             } else {
@@ -2886,7 +2968,7 @@ impl FolderView {
             }
             // every search shares one (issue 165: "Would be nice if it remembered the last time I searched I asked for the results to
             // be sorted by date")
-            Location::Search { .. } => {
+            Location::Search { .. } | Location::SnapshotSearch { .. } => {
                 let l = self.layout_now();
                 crate::layouts::set(std::path::Path::new(SEARCH_LAYOUT), l, cx);
             }
@@ -2931,7 +3013,7 @@ impl FolderView {
             return;
         }
         // search results: as the last search was sorted and laid out (else as the folder searched in, the tab's)
-        if matches!(self.location(), Location::Search { .. }) {
+        if matches!(self.location(), Location::Search { .. } | Location::SnapshotSearch { .. }) {
             if let Some(l) = crate::layouts::get(std::path::Path::new(SEARCH_LAYOUT), cx) {
                 self.apply_layout_values(l, false, cx);
             }
@@ -4660,12 +4742,12 @@ impl FolderView {
 
     /// Results from many folders (search, tag): entries carry their own parent folder.
     pub fn is_search(&self) -> bool {
-        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. })
+        matches!(self.location(), Location::Search { .. } | Location::SnapshotSearch { .. } | Location::Tag(_) | Location::Library { .. })
     }
 
     /// True while this tab browses an imported snapshot (historical, read-only).
     pub fn is_snapshot_location(&self) -> bool {
-        matches!(self.location(), Location::Snapshot { .. })
+        matches!(self.location(), Location::Snapshot { .. } | Location::SnapshotSearch { .. })
     }
 
     /// True when any selected entry comes from a snapshot: destructive operations
@@ -4695,7 +4777,9 @@ impl FolderView {
     /// The snapshot location's own data, for the banner and the compare flow.
     pub(crate) fn snapshot_info(&self) -> Option<(String, PathBuf, Option<PathBuf>, PathBuf)> {
         match self.location() {
-            Location::Snapshot { name, file, root, dir } => Some((name.clone(), file.clone(), root.clone(), dir.clone())),
+            Location::Snapshot { name, file, root, dir } | Location::SnapshotSearch { name, file, root, dir, .. } => {
+                Some((name.clone(), file.clone(), root.clone(), dir.clone()))
+            }
             _ => None,
         }
     }
@@ -5961,7 +6045,7 @@ impl FolderView {
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if shown == 0 && !self.loading {
             // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
+            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. } | Location::SnapshotSearch { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
             empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)

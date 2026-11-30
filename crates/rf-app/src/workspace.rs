@@ -465,6 +465,12 @@ fn session_text(loc: &Location) -> String {
     match loc {
         Location::Path(p) => rf_core::history::redact_credentials(&p.to_string_lossy()),
         Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+        // A snapshot tab comes back as its linked folder: `load()` then
+        // redirects it to the snapshot again. Detached snapshots have
+        // no folder to come back to, so they come back as Home.
+        Location::Snapshot { root: Some(p), .. } | Location::SnapshotSearch { root: Some(p), .. } => {
+            rf_core::history::redact_credentials(&p.to_string_lossy())
+        }
         Location::RecycleBin => "shell:RecycleBinFolder".into(),
         Location::Downloads => "rustyfiles:downloads".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
@@ -2439,16 +2445,34 @@ impl Workspace {
 
     /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
     fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        // (a page that is no folder, Home: every indexed drive, the empty root; it searched nothing at all before, issue 377)
-        let root = match self.active_tab().read(cx).location() {
-            Location::Search { root, .. } => root.clone(),
-            l => l.path().map(Path::to_path_buf).unwrap_or_default(),
-        };
         if q.is_empty() {
             return;
         }
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-        self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
+        // A search started inside a loaded snapshot searches the
+        // snapshot, not the live disk: `Location::Search` has no room
+        // for the snapshot file, and its empty root used to search
+        // every indexed drive instead.
+        match self.active_tab().read(cx).location().clone() {
+            Location::Snapshot { name, file, root, dir } => {
+                self.active_tab().clone().update(cx, |v, cx| {
+                    v.navigate(Location::SnapshotSearch { name, file, root, dir, query: q }, cx)
+                });
+            }
+            Location::SnapshotSearch { name, file, root, dir, .. } => {
+                self.active_tab().clone().update(cx, |v, cx| {
+                    v.navigate(Location::SnapshotSearch { name, file, root, dir, query: q }, cx)
+                });
+            }
+            loc => {
+                // (a page that is no folder, Home: every indexed drive, the empty root; it searched nothing at all before, issue 377)
+                let root = match loc {
+                    Location::Search { root, .. } => root.clone(),
+                    l => l.path().map(Path::to_path_buf).unwrap_or_default(),
+                };
+                self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
+            }
+        }
         self.focus_active(window, cx);
     }
 
@@ -3424,7 +3448,7 @@ impl Workspace {
         let searching = self.search_mode;
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match &loc {
-            Location::Search { query, .. } => Some(query.clone()),
+            Location::Search { query, .. } | Location::SnapshotSearch { query, .. } => Some(query.clone()),
             _ => (!live_query.is_empty()).then_some(live_query),
         };
 
@@ -3588,6 +3612,10 @@ impl Workspace {
                 // (a search started on Home has no folder: back to Home)
                 if let Location::Search { root, .. } = v.location().clone() {
                     v.navigate(if root.as_os_str().is_empty() { Location::Home } else { Location::Path(root) }, cx);
+                }
+                // leave a snapshot search back to the snapshot folder it started in
+                if let Location::SnapshotSearch { name, file, root, dir, .. } = v.location().clone() {
+                    v.navigate(Location::Snapshot { name, file, root, dir }, cx);
                 }
             });
         }
@@ -5804,7 +5832,7 @@ impl Render for Workspace {
         // the command bar acts on folder contents: not on Home, Settings, the Recycle Bin…
         // (the Windows look keeps it on Home too, greyed out as Explorer's is: it went away and the page jumped up, issue 229)
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. })
+        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::SnapshotSearch { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. })
             || (explorer_look && matches!(self.active_tab().read(cx).location(), Location::Home));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, cx).into_any_element());
         let (top_commandbar, content_commandbar) = if windows_theme { (commandbar, None) } else { (None, commandbar) };
