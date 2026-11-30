@@ -316,6 +316,13 @@ pub fn virtual_root(name: &str) -> PathBuf {
     PathBuf::from(format!("snapshot://{}", virtual_root_name(name)))
 }
 
+/// True for a detached snapshot's virtual path. The rendering is
+/// platform-dependent (`snapshot:\Docs\...` on Windows), so callers
+/// must use this, never a literal `"snapshot://"` match.
+pub fn is_virtual_path(p: &Path) -> bool {
+    p.to_string_lossy().starts_with("snapshot:")
+}
+
 /// The snapshot name as used in a virtual-path prefix: separators and
 /// `:` are replaced, so a name like `a/b` cannot reshape the virtual
 /// tree. One place, used by both `flatten` and `SnapshotProvider`.
@@ -800,7 +807,7 @@ impl SnapshotProvider {
 /// relative path (`added`/`removed` carry the one entry that exists,
 /// `changed` carries old then new). `changed` = size, date or kind
 /// differs. Pure: no disk access, so it is testable on any platform.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SnapshotDiff {
     pub added: Vec<(PathBuf, Entry)>,
     pub removed: Vec<(PathBuf, Entry)>,
