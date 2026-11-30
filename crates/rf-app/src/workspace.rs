@@ -191,6 +191,9 @@ pub struct Workspace {
     session_name: Option<String>,
     palette: Option<Entity<crate::command_palette::CommandPalette>>,
     bulk: Option<Entity<crate::bulk_rename::BulkRename>>,
+    dup_finder: Option<Entity<crate::dup_finder::DupFinder>>,
+    batch_ops: Option<Entity<crate::batch_ops::BatchOps>>,
+    snap_diff: Option<Entity<crate::snapshot_diff::SnapshotDiffView>>,
     /// Last window title / session snapshot we pushed (avoid redundant work every frame).
     last_title: String,
     /// Tab strip scrolling (many tabs): keeps the active tab in view.
@@ -224,6 +227,9 @@ pub struct Workspace {
     hd_seen: u64,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
+    _dup_sub: Option<Subscription>,
+    _batch_sub: Option<Subscription>,
+    _diff_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -1039,6 +1045,9 @@ impl Workspace {
             session_name: None,
             palette: None,
             bulk: None,
+            dup_finder: None,
+            batch_ops: None,
+            snap_diff: None,
             last_title: String::new(),
             tab_scroll: ScrollHandle::new(),
             sidebar_scroll_hovered: false,
@@ -1058,6 +1067,9 @@ impl Workspace {
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
             last_session: Vec::new(),
             _bulk_sub: None,
+            _dup_sub: None,
+            _batch_sub: None,
+            _diff_sub: None,
             _palette_sub: None,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
@@ -1350,6 +1362,11 @@ impl Workspace {
                 });
             }
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
+            FolderEvent::FindDuplicates(root) => this.open_dup_finder(root.clone(), window, cx),
+            FolderEvent::BatchOps(paths) => this.open_batch_ops(paths.clone(), window, cx),
+            FolderEvent::ShowSnapshotDiff { old_name, new_name, diff } => {
+                this.open_snapshot_diff(old_name.clone(), new_name.clone(), diff.clone(), window, cx)
+            }
             FolderEvent::AddToShelf(paths) => {
                 let paths = paths.clone();
                 this.shelf.update(cx, |s, cx| {
@@ -1878,6 +1895,56 @@ impl Workspace {
             }
         }));
         self.bulk = Some(br);
+        cx.notify();
+    }
+
+    fn open_dup_finder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::dup_finder::{DupFinder, DupFinderEvent};
+        let df = cx.new(|cx| DupFinder::new(root, cx));
+        self._dup_sub = Some(cx.subscribe_in(&df, window, |this, _, ev: &DupFinderEvent, window, cx| match ev {
+            DupFinderEvent::Close => {
+                this.dup_finder = None;
+                this._dup_sub = None;
+                this.with_tab(cx, |v, cx| v.soft_reload(cx));
+                this.focus_active(window, cx);
+                cx.notify();
+            }
+        }));
+        self.dup_finder = Some(df);
+        cx.notify();
+    }
+
+    fn open_batch_ops(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::batch_ops::{BatchOps, BatchOpsEvent};
+        if paths.is_empty() {
+            return;
+        }
+        let bo = cx.new(|cx| BatchOps::new(paths, cx));
+        self._batch_sub = Some(cx.subscribe_in(&bo, window, |this, _, ev: &BatchOpsEvent, window, cx| match ev {
+            BatchOpsEvent::Close => {
+                this.batch_ops = None;
+                this._batch_sub = None;
+                this.with_tab(cx, |v, cx| v.soft_reload(cx));
+                this.focus_active(window, cx);
+                cx.notify();
+            }
+        }));
+        self.batch_ops = Some(bo);
+        cx.notify();
+    }
+
+    fn open_snapshot_diff(&mut self, old_name: String, new_name: String, diff: rf_core::snapshot::SnapshotDiff, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::snapshot_diff::{SnapshotDiffEvent, SnapshotDiffView};
+        let sd = cx.new(|cx| SnapshotDiffView::new(old_name, new_name, diff, cx));
+        self._diff_sub = Some(cx.subscribe_in(&sd, window, |this, _, ev: &SnapshotDiffEvent, window, cx| match ev {
+            SnapshotDiffEvent::Close => {
+                this.snap_diff = None;
+                this._diff_sub = None;
+                this.focus_active(window, cx);
+                cx.notify();
+            }
+        }));
+        self.snap_diff = Some(sd);
         cx.notify();
     }
 
@@ -6010,7 +6077,7 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && room_for_preview && self.active_tab().read(cx).location().path().is_some();
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
+        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || self.dup_finder.is_some() || self.batch_ops.is_some() || self.snap_diff.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
@@ -6138,6 +6205,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.with_tab(cx, |v, cx| v.forward(cx))))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))
+            .on_action(cx.listener(|this, _: &ImportSnapshot, _, cx| this.with_tab(cx, |v, cx| crate::snapshot_ui::import_snapshot(v, cx))))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
@@ -6412,6 +6480,45 @@ impl Render for Workspace {
                     .bg(hsla(0., 0., 0., 0.3))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(br)
+            }))
+            .children(self.dup_finder.clone().map(|df| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(df)
+            }))
+            .children(self.batch_ops.clone().map(|bo| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(bo)
+            }))
+            .children(self.snap_diff.clone().map(|sd| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(sd)
             }))
     }
 }

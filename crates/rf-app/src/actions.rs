@@ -13,6 +13,7 @@ gpui_kit::actions!(
         DialogPrev,
         GoUp,
         GoHome,
+        ImportSnapshot,
         Refresh,
         OpenSelected,
         SelectNext,

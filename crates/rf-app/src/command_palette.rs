@@ -38,6 +38,7 @@ fn offered(mut cmds: Vec<Cmd>, terminal: bool) -> Vec<Cmd> {
 fn commands() -> Vec<Cmd> {
     vec![
         cmd!("Yeni sekme", "Ctrl+T", L::Plus, NewTab),
+        cmd!("Anlık görüntü aç…", "", L::Camera, ImportSnapshot),
         cmd!("Yeni pencere", "Ctrl+N", L::AppWindow, NewWindow),
         cmd!("Sekmeyi kapat", "Ctrl+W", L::X, CloseTab),
         cmd!("Sekmeyi çoğalt", "Ctrl+Shift+K", L::Copy, DuplicateTab),
