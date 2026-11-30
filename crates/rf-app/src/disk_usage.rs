@@ -61,6 +61,13 @@ pub struct DiskUsageView {
     metric: Metric,
     /// Children of `cur`, biggest first.
     kids: Vec<u32>,
+    /// "En büyük dosyalar" mode: the list shows the biggest files in
+    /// the whole scanned tree instead of the current folder's children.
+    biggest_mode: bool,
+    /// File ids, biggest first (whole tree, current metric), top 100.
+    biggest: Vec<u32>,
+    /// Note after a delete ("1 öğe silindi…"): the rescan refreshes the tree.
+    biggest_note: Option<String>,
     selected: Option<u32>,
     hover: Option<u32>,
     /// Size of the treemap area, measured while drawing.
@@ -80,6 +87,9 @@ impl DiskUsageView {
             cur: 0,
             metric: Metric::Logical,
             kids: Vec::new(),
+            biggest_mode: false,
+            biggest: Vec::new(),
+            biggest_note: None,
             selected: None,
             hover: None,
             area: size(px(600.), px(400.)),
@@ -108,6 +118,7 @@ impl DiskUsageView {
                         v.scan = None;
                         v.cur = 0;
                         v.refresh_kids();
+                        v.compute_biggest();
                         cx.notify();
                         return true;
                     }
@@ -147,8 +158,75 @@ impl DiskUsageView {
         if self.metric != m {
             self.metric = m;
             self.refresh_kids();
+            self.compute_biggest();
             cx.notify();
         }
+    }
+
+    /// The biggest files in the whole scanned tree (current metric), top 100.
+    /// Purely a view over the finished tree — the walk itself is untouched.
+    fn compute_biggest(&mut self) {
+        let Some(t) = &self.tree else {
+            self.biggest.clear();
+            return;
+        };
+        let m = self.metric;
+        let mut ids: Vec<u32> = (0..t.len() as u32).filter(|&i| !t.is_dir(i)).collect();
+        ids.sort_by(|&a, &b| t.weight(b, m).cmp(&t.weight(a, m)));
+        ids.truncate(100);
+        self.biggest = ids;
+    }
+
+    fn set_biggest_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.biggest_mode != on {
+            self.biggest_mode = on;
+            if on {
+                self.compute_biggest();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Delete one file to the Recycle Bin, after a confirm; then rescan,
+    /// so the tree and the biggest-files list agree again. The view's
+    /// own scan restarts (closing the tab still stops it).
+    fn delete_biggest(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = &self.tree else { return };
+        if t.is_dir(id) {
+            return;
+        }
+        let path = t.path(id);
+        let name = t.name(id).to_string();
+        let size = format::size(t.weight(id, self.metric));
+        let ask = crate::prompt::ask(
+            t!("Bu dosya silinsin mi?"),
+            format!("{name} ({size}) {}", t!("geri dönüşüm kutusuna taşınacak.")),
+            window,
+            cx,
+        );
+        let me = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let yes = ask.await.unwrap_or(false);
+            if !yes {
+                return;
+            }
+            let _ = cx.update(|cx| crate::status_center::delete(cx, vec![path], false));
+            let _ = me.update(cx, |v, cx| {
+                v.biggest_note = Some(format!("{} {}", crate::i18n::items(1), t!("silindi (geri dönüşüm kutusunda)")));
+                v.rescan(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        self.scan = Some(DiskScan::start(self.root.clone()));
+        self.tree = None;
+        self.biggest.clear();
+        self.selected = None;
+        self.progress = (0, 0);
+        self.poll(cx);
+        cx.notify();
     }
 
     /// Click on a row or rectangle: folders open, files get selected; a double click on a
@@ -328,6 +406,20 @@ impl Render for DiskUsageView {
                 .on_click(cx.listener(move |v, _, _, cx| v.set_metric(m, cx)))
                 .child(label)
         };
+        let biggest_mode = self.biggest_mode;
+        let mode_seg = |id: &'static str, label: &'static str, active: bool, target: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded(theme::RADIUS_SM)
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |d| d.bg(p.selection).text_color(p.text))
+                .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                .on_click(cx.listener(move |v, _, _, cx| v.set_biggest_mode(target, cx)))
+                .child(label)
+        };
         let summary = format!(
             "{} · {}",
             format::size(t.weight(cur, metric)),
@@ -351,6 +443,15 @@ impl Render for DiskUsageView {
                     .bg(p.pressed)
                     .child(seg("m-logical", t!("Boyut"), Metric::Logical))
                     .child(seg("m-disk", t!("Diskteki boyut"), Metric::OnDisk)),
+            )
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.pressed)
+                    .child(mode_seg("m-cur", t!("Bu klasör"), !biggest_mode, false))
+                    .child(mode_seg("m-big", t!("En büyük dosyalar"), biggest_mode, true)),
             );
 
         // ---- list
@@ -492,7 +593,7 @@ impl Render for DiskUsageView {
 
         // ---- footer: what is under the pointer
         let focus = hover.or(selected).unwrap_or(cur);
-        let foot = {
+        let mut foot = {
             let path = t.path(focus);
             let mut s = format!("{}  ·  {}", path.to_string_lossy(), format::size(t.weight(focus, metric)));
             if t.is_dir(focus) {
@@ -503,17 +604,95 @@ impl Render for DiskUsageView {
             }
             s
         };
+        if biggest_mode {
+            if let Some(n) = &self.biggest_note {
+                foot = n.clone();
+            }
+        }
+
+        // ---- biggest files (whole tree): name, folder, size, delete.
+        // The list replaces the folder list + treemap in this mode.
+        let body: AnyElement = if biggest_mode {
+            let mut blist = v_flex().id("du-biglist").flex_1().min_h_0().overflow_y_scroll().p_1();
+            for (i, &id) in self.biggest.iter().enumerate() {
+                let w = t.weight(id, metric);
+                let path = t.path(id);
+                let rel = path.strip_prefix(&self.root).unwrap_or(&path);
+                let parent = rel.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                let cat = category_of(t, id);
+                let sel = self.selected == Some(id);
+                let hov = self.hover == Some(id);
+                blist = blist.child(
+                    h_flex()
+                        .id(("du-bigrow", i))
+                        .relative()
+                        .h(theme::ROW_H)
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded(theme::RADIUS_SM)
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(sel, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                        .when(!sel && hov, |d| d.bg(p.hover))
+                        .on_hover(cx.listener(move |v, on: &bool, _, cx| {
+                            let want = on.then_some(id);
+                            if *on && v.hover != want || !*on && v.hover == Some(id) {
+                                v.hover = want;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
+                        .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()))
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(parent),
+                        )
+                        .child(div().w(px(76.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(format::size(w)))
+                        .child(
+                            div()
+                                .id(("du-bigdel", i))
+                                .size(px(28.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme::RADIUS_SM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(cx.listener(move |v, _, window, cx| v.delete_biggest(id, window, cx)))
+                                .child(Icon::new(L::Trash).size(px(14.)).text_color(p.text_secondary)),
+                        ),
+                );
+            }
+            if self.biggest.is_empty() {
+                blist = blist.child(div().p_4().text_sm().text_color(p.text_tertiary).child(t!("Bu klasör boş")));
+            }
+            div().flex_1().min_h_0().child(blist).into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(v_flex().w(px(430.)).flex_shrink_0().h_full().border_r_1().border_color(p.divider).child(list))
+                .child(div().relative().flex_1().min_w_0().h_full().p_2().child(div().relative().size_full().child(probe).child(map)))
+                .into_any_element()
+        };
 
         v_flex()
             .size_full()
             .child(header)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(v_flex().w(px(430.)).flex_shrink_0().h_full().border_r_1().border_color(p.divider).child(list))
-                    .child(div().relative().flex_1().min_w_0().h_full().p_2().child(div().relative().size_full().child(probe).child(map))),
-            )
+            .child(body)
             .child(
                 div()
                     .px_3()
