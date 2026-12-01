@@ -39,10 +39,51 @@ struct Palette {
         return hex(v)
     }
 
+    /// Relative luminance of an opaque sRGB colour (WCAG 2.1).
+    static func relativeLuminance(_ color: NSColor) -> CGFloat {
+        guard let c = color.usingColorSpace(.sRGB) else { return 0 }
+        func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
+    }
+
+    /// Composites `foreground` (which may be translucent) over an opaque `background`.
+    static func composite(_ foreground: NSColor, over background: NSColor) -> NSColor {
+        guard let fg = foreground.usingColorSpace(.sRGB), let bg = background.usingColorSpace(.sRGB) else { return foreground }
+        let a = fg.alphaComponent
+        return NSColor(
+            srgbRed: fg.redComponent * a + bg.redComponent * (1 - a),
+            green: fg.greenComponent * a + bg.greenComponent * (1 - a),
+            blue: fg.blueComponent * a + bg.blueComponent * (1 - a),
+            alpha: 1)
+    }
+
+    /// WCAG contrast ratio (1…21) of `foreground` drawn over an opaque `background`.
+    static func contrastRatio(_ foreground: NSColor, over background: NSColor) -> CGFloat {
+        let l1 = relativeLuminance(composite(foreground, over: background))
+        let l2 = relativeLuminance(background)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    /// White or near-black text, whichever has higher contrast over `background`.
+    private static func contrastText(on background: NSColor) -> NSColor {
+        let white = hex(0xFFFFFF), dark = hex(0x000000, 0.90)
+        return contrastRatio(white, over: background) >= contrastRatio(dark, over: background) ? white : dark
+    }
+
     /// The accent (chosen, else the system's) as Windows would shade it for this theme.
     @MainActor
     private static func shadedAccent(dark: Bool) -> NSColor {
-        let base = parse(AppSettings.accent) ?? NSColor.controlAccentColor
+        let base: NSColor
+        if let custom = parse(AppSettings.accent) {
+            base = custom
+        } else {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
+            var resolved = NSColor.controlAccentColor
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.controlAccentColor
+            }
+            base = resolved
+        }
         guard let a = base.usingColorSpace(.sRGB) else { return dark ? hex(0x60CDFF) : hex(0x005FB8) }
         return dark ? (a.blended(withFraction: 0.45, of: .white) ?? a) : (a.blended(withFraction: 0.25, of: .black) ?? a)
     }
@@ -64,18 +105,18 @@ struct Palette {
                 cardBg: hex(0xF9F9F9),
                 tileBg: hex(0xFFFFFF, 0.70),
                 tileHover: hex(0xF9F9F9, 0.50),
-                border: hex(0x000000, 0.07),
-                divider: hex(0x000000, 0.07),
+                border: hex(0x000000, 0.11),
+                divider: hex(0x000000, 0.10),
                 text: hex(0x000000, 0.90),
-                textSecondary: hex(0x000000, 0.62),
-                textTertiary: hex(0x000000, 0.45),
+                textSecondary: hex(0x000000, 0.68),
+                textTertiary: hex(0x000000, 0.55),
                 accent: accent,
-                accentText: hex(0xFFFFFF),
+                accentText: contrastText(on: accent),
                 hover: hex(0x000000, 0.04),
-                pressed: hex(0x000000, 0.07),
-                selection: hex(0x000000, 0.06),
+                pressed: hex(0x000000, 0.08),
+                selection: hex(0x000000, 0.07),
                 selectionBorder: accent.withAlphaComponent(0.55),
-                tabActive: hex(0xFFFFFF, 0.70),
+                tabActive: hex(0xFFFFFF, 0.92),
                 danger: hex(0xC42B1C))
         }
         if AppSettings.theme == .black {
@@ -124,6 +165,16 @@ struct Palette {
         cache[dark] = p
         return p
     }
+}
+
+extension Palette {
+    /// The shade of every other row with Appearance › Alternating row colors (theme.rs
+    /// `Palette::stripe`): a faint wash of the text colour.
+    var stripe: NSColor { text.withAlphaComponent(dark ? 0.035 : 0.03) }
+
+    /// A hovered row while rows alternate: a step darker than the stripe, as `hover` is over a
+    /// plain row; the plain hover was the stripe's own shade (theme.rs `Palette::stripe_hover`).
+    var stripeHover: NSColor { hover.withAlphaComponent(hover.alphaComponent + stripe.alphaComponent) }
 }
 
 /// The app's icons. Appearance › Icons picks the set: "macos" draws Apple's SF Symbols, as
@@ -390,14 +441,18 @@ enum Icons {
 /// A glass lens: the Liquid Glass piece that marks a selection over a glass window (the
 /// sidebar's selected place, the active tab, the round glass behind "+"), where the Windows
 /// app draws HyperGlass lenses. It sits *under* the drawn content, so text stays on top.
+/// In light mode it switches from `.clear` to `.regular` so dark text over it never drops
+/// into dark clear-glass refraction.
 @MainActor
 final class LensView: NSGlassEffectView {
     init(cornerRadius: CGFloat) {
         super.init(frame: .zero)
         self.cornerRadius = cornerRadius
-        style = .clear
-        // live lensing under the pointer and on press (macOS 27)
-        if #available(macOS 27.0, *) { effectIsInteractive = true }
+        // live lensing under the pointer and on press (macOS 27); use KVC selector check so macOS 26 SDK builds cleanly
+        if #available(macOS 27.0, *), responds(to: Selector(("setEffectIsInteractive:"))) {
+            setValue(true, forKey: "effectIsInteractive")
+        }
+        applyAppearance()
     }
 
     @available(*, unavailable)
@@ -407,6 +462,21 @@ final class LensView: NSGlassEffectView {
 
     /// Lenses never take clicks; the view above them does.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func applyAppearance() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        style = dark ? .clear : .regular
+    }
 
     /// Moves to `frame`, sliding there when it was already showing (the lens travels from the
     /// old selection to the new one, as on Windows).

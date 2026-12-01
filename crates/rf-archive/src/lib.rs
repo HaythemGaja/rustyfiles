@@ -116,7 +116,28 @@ pub struct Options {
     /// it); empty = everything. Zip, 7z and RAR skip the other members without decoding them
     /// where the format allows; other formats read past them.
     pub only: Vec<String>,
+    /// Extraction only: the most bytes written in all. A member whose stream turns out bigger than its header said stops the
+    /// extraction with an error, whatever the header claimed (a private security report: a small crafted archive selected for the
+    /// preview could fill the temp folder). `None`: no limit (an extraction the user asked for, with its progress and its Cancel).
+    pub max_bytes: Option<u64>,
 }
+
+thread_local! {
+    /// [`Options::max_bytes`] of the extraction running on this thread (the writers read it where the options do not reach).
+    static MAX_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// The error an extraction stops with when it writes more than [`Options::max_bytes`].
+fn too_big() -> anyhow::Error {
+    anyhow::anyhow!("Arşiv girdisi bildirdiğinden çok daha büyük açılıyor; durduruldu")
+}
+
+/// The most bytes [`list_with`] decodes to tell the size of a single compressed file (`.xz`, `.bz2`, `.zst`): a small crafted file
+/// can decode to terabytes, and listing it read all of them (a private security report). Bigger is shown with no size.
+const LIST_DECODE_MAX: u64 = 1 << 30;
+
+/// The most members a tar listing reads.
+const LIST_TAR_MAX: usize = 2_000_000;
 
 /// The `Options::only` matcher.
 #[derive(Debug, Clone, Default)]
@@ -647,6 +668,7 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let mut ar = tar::Archive::new(stream);
             for e in ar.entries().context("Tar okunamadı")? {
                 let e = e.context("Tar girdisi okunamadı")?;
+                anyhow::ensure!(out.len() < LIST_TAR_MAX, "Tar arşivinde çok fazla girdi var");
                 let h = e.header();
                 let t = h.entry_type();
                 if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
@@ -670,8 +692,9 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let size = match k {
                 Kind::Gz => gzip_isize(path).unwrap_or(0),
                 _ => {
-                    let mut s = open_stream(k, path, Rc::new(Cell::new(0)))?;
-                    io::copy(&mut s, &mut io::sink()).context("Sıkıştırılmış dosya okunamadı")?
+                    let s = open_stream(k, path, Rc::new(Cell::new(0)))?;
+                    let n = io::copy(&mut s.take(LIST_DECODE_MAX + 1), &mut io::sink()).context("Sıkıştırılmış dosya okunamadı")?;
+                    if n > LIST_DECODE_MAX { 0 } else { n }
                 }
             };
             Ok(vec![ArchiveEntry {
@@ -785,6 +808,9 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
+    /// [`Options::max_bytes`], and what the finished members wrote.
+    max: u64,
+    written_all: u64,
 }
 
 impl<'a> Extractor<'a> {
@@ -807,6 +833,8 @@ impl<'a> Extractor<'a> {
             last_emit: 0,
             read_failed: false,
             only: Only::default(),
+            max: MAX_BYTES.with(|m| m.get()),
+            written_all: 0,
         }
     }
 
@@ -855,7 +883,14 @@ impl<'a> Extractor<'a> {
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => target = unique_path(&wanted, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // (every free name taken: the same one again would loop for ever, a private security report)
+                    let next = unique_path(&wanted, true);
+                    if next == target {
+                        return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display()));
+                    }
+                    target = next;
+                }
                 Err(e) => return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display())),
             }
         };
@@ -881,6 +916,9 @@ impl<'a> Extractor<'a> {
                 w.write_all(&self.buf[..k]).with_context(|| format!("Yazılamadı: {}", target.display()))?;
                 n += k as u64;
                 self.done += k as u64;
+                if self.written_all.saturating_add(n) > self.max {
+                    return Err(too_big());
+                }
                 self.emit(display, false);
             }
             w.flush()?;
@@ -893,6 +931,7 @@ impl<'a> Extractor<'a> {
         drop(file);
         match res {
             Ok(n) => {
+                self.written_all = self.written_all.saturating_add(n);
                 self.stats.files += 1;
                 self.stats.bytes += n;
                 Ok(())
@@ -930,6 +969,14 @@ pub fn extract_with(
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| format!("Desteklenmeyen arşiv türü: {}", archive.display()))?;
     fs::create_dir_all(dest_dir).with_context(|| format!("Klasör oluşturulamadı: {}", dest_dir.display()))?;
+    // the limit for this extraction's writers, put back however it ends
+    struct Limit(u64);
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            MAX_BYTES.with(|m| m.set(self.0));
+        }
+    }
+    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
@@ -1931,6 +1978,30 @@ mod tests {
             let _ = fs::remove_dir_all(&out);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    /// A member that writes more than the extraction may (a private security report: a small archive decoding to gigabytes for the
+    /// preview) stops it, and leaves no half file; the same archive extracts without a limit.
+    #[test]
+    fn a_limit_on_the_bytes_written_stops_the_extraction() {
+        let out = tmp("bomb");
+        let arch = out.join("bomb.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("big.bin", o).unwrap();
+            zw.write_all(&vec![0u8; 4 << 20]).unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = out.join("capped");
+        let opts = Options { max_bytes: Some(1 << 20), ..Default::default() };
+        let err = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+        assert!(!dest.join("big.bin").exists(), "no half file");
+        let free = out.join("free");
+        extract_with(&arch, &free, &Options::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::metadata(free.join("big.bin")).unwrap().len(), 4 << 20);
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

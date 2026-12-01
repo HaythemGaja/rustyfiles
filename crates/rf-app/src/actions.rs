@@ -34,6 +34,15 @@ gpui_kit::actions!(
         NextTab,
         PrevTab,
         ReopenClosedTab,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectTab9,
         FocusAddress,
         FocusSearch,
         ToggleHidden,
@@ -143,7 +152,8 @@ pub fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     cx.bind_keys([KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
     // Tab and Shift+Tab walk the window's panes: the address bar, the folder tree, the file list (issue 38: "TAB does not work
-    // anywhere"). In the list's own context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.
+    // anywhere"), and in the Open / Save dialog the name box after the list, as in Windows' own dialog. In the list's own
+    // context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.
     cx.bind_keys([
         KeyBinding::new("tab", FocusNextPane, Some(FOLDER_CTX)),
         KeyBinding::new("shift-tab", FocusPrevPane, Some(FOLDER_CTX)),
@@ -180,6 +190,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-x", CutItems, f),
         KeyBinding::new("ctrl-v", PasteItems, f),
         KeyBinding::new("ctrl-shift-v", PasteIntoSelected, f),
+        // the old Windows chords, as in Explorer, Total Commander and FAR (a discussion of 2026-11-30)
+        KeyBinding::new("ctrl-insert", CopyItems, f),
+        KeyBinding::new("shift-insert", PasteItems, f),
         KeyBinding::new("delete", DeleteItems, f),
         KeyBinding::new("ctrl-d", DeleteItems, f),
         // (Ctrl+D deletes, as in Explorer; a copy beside the item has its own chord, issue 161)
@@ -233,6 +246,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
+        KeyBinding::new("ctrl-1", SelectTab1, None),
+        KeyBinding::new("ctrl-2", SelectTab2, None),
+        KeyBinding::new("ctrl-3", SelectTab3, None),
+        KeyBinding::new("ctrl-4", SelectTab4, None),
+        KeyBinding::new("ctrl-5", SelectTab5, None),
+        KeyBinding::new("ctrl-6", SelectTab6, None),
+        KeyBinding::new("ctrl-7", SelectTab7, None),
+        KeyBinding::new("ctrl-8", SelectTab8, None),
+        KeyBinding::new("ctrl-9", SelectTab9, None),
         KeyBinding::new("ctrl-l", FocusAddress, None),
         KeyBinding::new("alt-d", FocusAddress, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),

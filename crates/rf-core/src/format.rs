@@ -93,22 +93,23 @@ pub fn set_units(u: Option<Units>) {
     }
 }
 
-/// The size names of a language by its code ("ru-RU"), where it has its own (the Cyrillic ones). Pure.
+/// The size names of a language by its code, the Windows app's ("ru-RU") or the Mac's ("ru"), where it has its own: the Cyrillic
+/// ones, and Polish "B" with a decimal comma ("1,50 MB", "512 B"; one word for bytes, "bajtów", would be wrong after 2, 3 and 4).
+/// Pure.
 pub fn units_for(code: &str) -> Option<Units> {
+    const LATIN: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    const LATIN_IEC: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     const CYR: [&str; 5] = ["КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     const CYR_IEC: [&str; 5] = ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
-    let bytes = match code {
-        "ru-RU" | "uk-UA" | "be-BY" => "байт",
-        "bg" => "байта",
-        "sr-Cyrl" => "бајтова",
+    // (exact codes: a Latin-script Serbian, "sr-Latn", must not get the Cyrillic names; the Mac's "sr" is Cyrillic)
+    let (bytes, units, iec) = match code {
+        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC),
+        "bg" => ("байта", CYR, CYR_IEC),
+        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC),
+        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC),
         _ => return None,
     };
-    Some(Units {
-        bytes,
-        units: CYR,
-        iec: CYR_IEC,
-        mark: ',',
-    })
+    Some(Units { bytes, units, iec, mark: ',' })
 }
 
 /// The words of the relative times ("5 minutes ago"), in the UI language.
@@ -230,6 +231,19 @@ mod units_tests {
         assert_eq!(size_in(1536, true, false, true, Some(&ru)), "1,50 КиБ");
         assert!(units_for("de-DE").is_none(), "the others keep KB, MB");
         assert_eq!(size_in(1536, true, false, false, None), "1.50 KB");
+    }
+
+    #[test]
+    fn polish_writes_a_decimal_comma_and_b_and_the_mac_codes_count() {
+        let pl = units_for("pl-PL").unwrap();
+        assert_eq!(size_in(1536 * 1024, true, false, false, Some(&pl)), "1,50 MB");
+        assert_eq!(size_in(0, true, false, false, Some(&pl)), "0 B");
+        assert_eq!(size_in(1536, true, false, true, Some(&pl)), "1,50 KiB");
+        assert_eq!(units_for("pl"), Some(pl));
+        assert_eq!(units_for("ru"), units_for("ru-RU"));
+        assert_eq!(units_for("sr"), units_for("sr-Cyrl"));
+        assert!(units_for("zh-Hans").is_none());
+        assert!(units_for("sr-Latn").is_none(), "Latin-script Serbian keeps KB, MB");
     }
 }
 

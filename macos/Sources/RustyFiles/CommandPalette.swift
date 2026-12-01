@@ -416,11 +416,17 @@ private final class PaletteBackground: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let r = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+        if !p.dark {
+            p.cardBg.withAlphaComponent(0.78).setFill()
+            r.fill()
+        }
         p.border.setStroke()
         r.stroke()
         p.divider.setFill()
         NSRect(x: 12, y: bounds.height - 54, width: bounds.width - 24, height: 1).fill()
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 private final class PaletteRow: NSTableCellView {

@@ -58,7 +58,7 @@ impl Archive {
     #[uniffi::constructor]
     pub fn open(path: String, password: Option<String>) -> Result<Arc<Self>, ArchiveError> {
         let p = PathBuf::from(&path);
-        let opts = rf_archive::Options { password: password.clone(), only: Vec::new() };
+        let opts = rf_archive::Options { password: password.clone(), only: Vec::new(), max_bytes: None };
         let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
         tree.entry(String::new()).or_default();
@@ -114,11 +114,14 @@ impl Archive {
     /// Writes the members at `inner_paths` (a folder brings everything under it) into `dest`,
     /// keeping their paths inside the archive. Returns how many files were written.
     pub fn extract(&self, inner_paths: Vec<String>, dest: String) -> Result<u64, ArchiveError> {
-        let only = inner_paths.iter().map(|p| norm(p)).collect();
-        let opts = rf_archive::Options { password: self.password.clone(), only };
-        let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
-            .map_err(ArchiveError::from_anyhow)?;
-        Ok(stats.files)
+        self.extract_max(inner_paths, dest, None)
+    }
+
+    /// [`Self::extract`] for a copy nobody asked for (Quick Look of the selection): it stops
+    /// with an error past 1 GiB + 64 MiB written, as Windows' automatic copies do, so a small
+    /// crafted archive cannot fill the disk by being selected.
+    pub fn extract_for_preview(&self, inner_paths: Vec<String>, dest: String) -> Result<u64, ArchiveError> {
+        self.extract_max(inner_paths, dest, Some((1 << 30) + (64 << 20)))
     }
 
     /// Everything into `dest` (created if missing).
@@ -162,8 +165,16 @@ impl Archive {
 }
 
 impl Archive {
+    fn extract_max(&self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>) -> Result<u64, ArchiveError> {
+        let only = inner_paths.iter().map(|p| norm(p)).collect();
+        let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes };
+        let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
+            .map_err(ArchiveError::from_anyhow)?;
+        Ok(stats.files)
+    }
+
     fn options(&self) -> rf_archive::Options {
-        rf_archive::Options { password: self.password.clone(), only: Vec::new() }
+        rf_archive::Options { password: self.password.clone(), only: Vec::new(), max_bytes: None }
     }
 }
 

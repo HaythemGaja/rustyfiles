@@ -43,6 +43,21 @@ pub struct Relaunch {
     pub args: String,
     /// `System.AppUserModel.RelaunchDisplayNameResource` when it is a plain name (not a `@file,-id` reference).
     pub name: Option<String>,
+    /// `System.AppUserModel.RelaunchIconResource`: the icon the window asks to be shown with (file and index), when the file is there.
+    /// A browser's installed web app sets it to the app's own icon, while its program is the browser (issue 689: Gmail installed from
+    /// Chrome showed Chrome's icon on the dock).
+    pub icon: Option<(PathBuf, i32)>,
+}
+
+/// An icon resource as the shell writes it, `C:\x\app.ico` or `C:\x\app.dll,-101`: the file and the index (0 when none is given).
+pub fn icon_resource(text: &str) -> Option<(PathBuf, i32)> {
+    let t = text.trim().trim_start_matches('@');
+    let (file, index) = match t.rsplit_once(',') {
+        Some((f, i)) if i.trim().parse::<i32>().is_ok() => (f, i.trim().parse::<i32>().ok()?),
+        _ => (t, 0),
+    };
+    let file = file.trim().trim_matches('"');
+    (!file.is_empty()).then(|| (PathBuf::from(file), index))
 }
 
 /// A relaunch command line's program and arguments: the program ends with its `.exe` and may stand in quotes. `None` for a command
@@ -56,7 +71,7 @@ pub fn relaunch_of(command: &str, name: Option<String>) -> Option<Relaunch> {
     }
     let args = line[end..].trim_start_matches('"').trim().to_string();
     let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && !n.starts_with('@'));
-    Some(Relaunch { program: PathBuf::from(program), args, name })
+    Some(Relaunch { program: PathBuf::from(program), args, name, icon: None })
 }
 
 impl Task {
@@ -125,7 +140,9 @@ pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
 /// whose program is on the disk; else none).
 fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
     use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource};
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     unsafe {
@@ -140,7 +157,11 @@ fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
         let id = text(&PKEY_AppUserModel_ID);
         let relaunch = text(&PKEY_AppUserModel_RelaunchCommand)
             .and_then(|c| relaunch_of(&c, text(&PKEY_AppUserModel_RelaunchDisplayNameResource)))
-            .filter(|r| r.program.is_file());
+            .filter(|r| r.program.is_file())
+            .map(|mut r| {
+                r.icon = text(&PKEY_AppUserModel_RelaunchIconResource).and_then(|t| icon_resource(&t)).filter(|(f, _)| f.is_file());
+                r
+            });
         (id, relaunch)
     }
 }
@@ -470,6 +491,10 @@ mod known_tests {
         let r = relaunch_of("C:/a/b.EXE", Some("@C:/a/b.exe,-101".into())).unwrap();
         assert_eq!((r.program, r.args.as_str(), r.name), (PathBuf::from("C:/a/b.EXE"), "", None), "a resource reference is no name");
         assert_eq!(relaunch_of("  ", None), None);
+        assert_eq!(super::icon_resource(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Web Applications\x\Gmail.ico"), Some((PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Web Applications\x\Gmail.ico"), 0)));
+        assert_eq!(super::icon_resource(r"@C:\a\app.dll,-101"), Some((PathBuf::from(r"C:\a\app.dll"), -101)));
+        assert_eq!(super::icon_resource(r"C:\a, b\x.ico"), Some((PathBuf::from(r"C:\a, b\x.ico"), 0)), "a comma in a folder name is no index");
+        assert_eq!(super::icon_resource("  "), None);
         assert_eq!(relaunch_of("shell:AppsFolder/x", None), None, "no program named");
     }
 

@@ -38,6 +38,114 @@ const MENU_OTHER_MOVE: u32 = 20;
 const MENU_EXTRACT_SMART: u32 = 21;
 const MENU_EXTRACT_PICK: u32 = 22;
 const MENU_TERMINAL_ADMIN: u32 = 23;
+const MENU_HYPERDOWNLOAD: u32 = 24;
+
+/// Whether one of our own rows in the classic menu ([`FolderView::show_native_menu`]) is shown under Settings › Context menu, by
+/// the same switches as in our right-click menu (`ctx_menu`): issue 620, with "Always the classic Windows menu" on the rows switched
+/// off there were still added. The background's copy-path and terminal rows have no switch in our menu either, so they stay.
+pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::settings::MenuPrefs) -> bool {
+    match id {
+        MENU_NEW_TAB => mp.open_in_new_tab,
+        MENU_PIN => mp.pin,
+        MENU_COPY_PATH => background || mp.copy_path,
+        MENU_TERMINAL | MENU_TERMINAL_ADMIN => background || mp.terminal,
+        MENU_EXTRACT_HERE | MENU_EXTRACT_SMART | MENU_EXTRACT_TO | MENU_EXTRACT_PICK | MENU_ZIP | MENU_7Z => mp.compress,
+        MENU_TAGS => mp.tags,
+        MENU_SHELF => mp.shelf,
+        _ => true,
+    }
+}
+
+/// Our "in use" window, for `path` that another program holds (the shell showed its own "File In Use" / "Folder In Use"): it names
+/// the programs that hold it (`rf_win::lockers`: open files, and programs working in a folder), and offers Retry, Close the programs
+/// (as their own close buttons would: they may ask to save) and Cancel. A program that is still there after that (it has no window of
+/// its own, or did not close) is offered for Force close the next time round; Windows' own shell, this program and the system's are
+/// never offered (`lockers::can_close`). Returns whether to try the operation again.
+pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
+    use crate::prompt::Kind;
+    use rf_win::lockers;
+    // the programs were asked to close and some are still there: the button forces them
+    let mut force = false;
+    loop {
+        let held = paths.clone();
+        let holders = cx.background_spawn(async move { lockers::who_holds(&held) }).await.unwrap_or_default();
+        let closable: Vec<u32> = holders.iter().filter(|l| lockers::can_close(l)).map(|l| l.pid).collect();
+        let rich = in_use_rich(&paths, &holders);
+        let msg = if holders.is_empty() { format!("{why}\n\n{}", t!("Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.")) } else { why.to_string() };
+        let mut labels: Vec<(SharedString, Kind)> = vec![(t!("Yeniden dene").into(), Kind::Primary)];
+        let close_ix = (!closable.is_empty()).then(|| {
+            labels.push(if force { (t!("Zorla kapat").into(), Kind::Danger) } else { (t!("Programları kapat").into(), Kind::Normal) });
+            labels.len() - 1
+        });
+        labels.push((t!("İptal").into(), Kind::Normal));
+        let Ok(rx) = handle.update(cx, |_, window, cx| crate::prompt::pick_rich(t!("Kullanımda"), msg, Some(rich), labels, window, cx)) else { return false };
+        let Ok(ix) = rx.await else { return false };
+        if ix == 0 {
+            return true;
+        }
+        if Some(ix) != close_ix {
+            return false;
+        }
+        if force {
+            log::info!("in use: force closing {closable:?} for {paths:?}");
+            cx.background_spawn(async move {
+                for pid in closable {
+                    if let Err(e) = lockers::end(pid) {
+                        log::warn!("in use: could not end {pid}: {e:#}");
+                    }
+                }
+                // (the system lets go of the program's handles a moment after it ends)
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            })
+            .await;
+            return true;
+        }
+        log::info!("in use: asking {closable:?} to close for {paths:?}");
+        let left = cx
+            .background_spawn(async move {
+                for &pid in &closable {
+                    lockers::ask_to_close(pid);
+                }
+                // up to 5 s for them to go (one may ask to save first: then the user answers it and presses Retry)
+                for _ in 0..50 {
+                    if !closable.iter().any(|&p| lockers::running(p)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                closable.iter().any(|&p| lockers::running(p))
+            })
+            .await;
+        if !left {
+            return true;
+        }
+        force = true;
+    }
+}
+
+/// The "in use" window's layout: a big lock, the item with its icon, name and folder, and the programs that hold it.
+fn in_use_rich(paths: &[PathBuf], holders: &[rf_win::lockers::Locker]) -> crate::prompt::Rich {
+    use gpui_kit::assets::IconName as L;
+    let Some(path) = paths.first() else { return crate::prompt::Rich { symbol: L::Lock, item: (L::File, SharedString::default(), None), list: None } };
+    let mut name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+    // (several items: the first one, and how many more)
+    if paths.len() > 1 {
+        name = format!("{name}  +{}", paths.len() - 1);
+    }
+    let place = path.parent().map(|d| SharedString::from(d.display().to_string()));
+    let icon = if path.is_dir() { L::Folder } else { L::File };
+    let list = (!holders.is_empty()).then(|| {
+        let rows = holders
+            .iter()
+            .map(|l| {
+                let text = if l.name.is_empty() { format!("PID {}", l.pid) } else { l.name.clone() };
+                (L::AppWindow, SharedString::from(text), SharedString::from(format!("PID {}", l.pid)))
+            })
+            .collect();
+        (SharedString::from(t!("Kullanan programlar")), rows)
+    });
+    crate::prompt::Rich { symbol: L::Lock, item: (icon, name.into(), place), list }
+}
 
 /// "photos.tar.gz" → "photos" (pure string work; the unique folder is chosen at extract time).
 pub(crate) fn archive_stem(p: &std::path::Path) -> String {
@@ -589,6 +697,15 @@ impl FolderView {
                     });
                 };
                 match clip {
+                    // items cut in the Recycle Bin: the shell restores them here under their own names (`rf_win::recycle::cut`)
+                    Some((paths, _)) if paths.iter().any(|p| rf_win::recycle::in_bin(p)) => {
+                        let target = rf_win::ctxmenu::ShellTarget::Background(dir.clone());
+                        rf_win::sta::run(move |owner| {
+                            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &target, "paste", (0, 0)) {
+                                log::warn!("paste from the Recycle Bin: {e:#}");
+                            }
+                        });
+                    }
                     Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, select),
                     None => crate::status_center::paste_virtual(cx, dir, select),
                 }
@@ -712,22 +829,8 @@ impl FolderView {
             DeletePref::PermanentOnly => permanent,
             DeletePref::Never => false,
         };
-        // a WSL distribution's folder sends no change notices: the view is read again when the deletion is over (Discord, 2026-11-23:
-        // "After deleting files from a WSL drive, they remain visible")
-        let view = cx.entity().downgrade();
-        let unwatched = paths.first().is_some_and(|p| rf_win::fastcopy::on_wsl(p));
-        let run = move |cx: &mut App, paths: Vec<PathBuf>| {
-            if unwatched {
-                let view = view.clone();
-                crate::status_center::delete_then(cx, paths, permanent, move |cx| {
-                    let _ = view.update(cx, |v, cx| v.soft_reload(cx));
-                });
-            } else {
-                crate::status_center::delete(cx, paths, permanent);
-            }
-        };
         if !ask {
-            run(cx, paths);
+            crate::status_center::delete(cx, paths, permanent);
             return;
         }
         let what = if paths.len() == 1 {
@@ -746,7 +849,7 @@ impl FolderView {
             None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    run(cx, paths.clone());
+                    crate::status_center::delete(cx, paths.clone(), permanent);
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
@@ -893,7 +996,9 @@ impl FolderView {
         let sel_end = if e.is_dir() { name.len() } else { e.stem_len().min(name.len()) };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
+            InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+            // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
+            InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
             _ => {}
         });
         input.update(cx, |s, cx| {
@@ -906,19 +1011,27 @@ impl FolderView {
 
     /// Applies the name in the rename box, when one is open (a press outside it).
     pub fn commit_rename_if_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.multi.is_some() {
+            // (a press in the box's own menu, which lies outside the box, is not a press elsewhere)
+            if !crate::fluent_menu::is_open(cx) {
+                self.commit_multi_rename(window, cx);
+            }
+            return;
+        }
         if self.renaming.is_some() {
             self.commit_rename(window, cx);
         }
     }
 
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_multi_rename();
         self.set_renaming(None, None);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// The extension (with its dot) that the list hides for this entry, if any.
-    fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
+    pub(crate) fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
         let e = self.entry(ei);
         let hidden = !cx.global::<crate::settings::Settings>().show_extensions && !e.is_dir() && !e.ext.is_empty();
         hidden.then(|| e.name[e.stem_len()..].to_string())
@@ -931,6 +1044,10 @@ impl FolderView {
     /// [`commit_rename`](Self::commit_rename), saying whether the name went through without a question or a notice on the screen
     /// (Tab goes on to the next item only then).
     pub(crate) fn commit_rename_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.multi.is_some() {
+            self.commit_multi_rename(window, cx);
+            return false;
+        }
         let Some((ei, input)) = self.renaming.take() else { return false };
         let typed = input.read(cx).value().trim().to_string();
         // characters Windows does not allow: tidied rather than refused, so that what was typed is not lost (issue 370)
@@ -1016,15 +1133,26 @@ impl FolderView {
                         let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                         return;
                     }
-                    let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
                     let ftp = rf_win::ftp::is_ftp(&f2);
-                    bg("rename", move || {
-                        // (an FTP server's item: the server renames it, issue 223)
-                        let r = if ftp { rf_win::ftp::rename(&f2.to_string_lossy(), &n2).map(|()| true).map_err(Into::into) } else { fileops::rename(&f2, &n2) };
-                        let _ = tx.send(r);
-                        Ok(true)
-                    });
-                    match rx.await {
+                    let result = loop {
+                        let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
+                        let (f3, n3) = (f2.clone(), n2.clone());
+                        bg("rename", move || {
+                            // (an FTP server's item: the server renames it, issue 223)
+                            let r = if ftp { rf_win::ftp::rename(&f3.to_string_lossy(), &n3).map(|()| true).map_err(Into::into) } else { fileops::rename(&f3, &n3) };
+                            let _ = tx.send(r);
+                            Ok(true)
+                        });
+                        let r = rx.await;
+                        // another program holds it: our own "in use" window (it was Windows' own), see `settle_in_use`
+                        if matches!(&r, Ok(Err(e)) if e.is::<fileops::InUse>())
+                            && settle_in_use(vec![f2.clone()], crate::t!("Başka bir programda açık olduğu için yeniden adlandırılamıyor."), handle, cx).await
+                        {
+                            continue;
+                        }
+                        break r;
+                    };
+                    match result {
                         Ok(Ok(true)) if ftp => {
                             // nothing watches a server: the list is read again
                             let _ = this.update(cx, |v, cx| v.refresh(cx));
@@ -1101,6 +1229,14 @@ impl FolderView {
                 }
                 v.push(item(MENU_EXTRACT_PICK, t!("Şuraya çıkar…")));
             }
+            // a .torrent file, with HyperDownload installed, as in our menu (issue 641)
+            if items.len() == 1
+                && items[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+                && items[0].is_file()
+                && crate::addons::installed(crate::hyperdownload::ID).is_some()
+            {
+                v.push(item(MENU_HYPERDOWNLOAD, t!("HyperDownload ile indir")));
+            }
             v.push(item(MENU_ZIP, t!("ZIP olarak sıkıştır")));
             v.push(item(MENU_7Z, t!("7z olarak sıkıştır")));
             v.push(item(MENU_TAGS, t!("Etiketle…")));
@@ -1115,8 +1251,11 @@ impl FolderView {
             v
         };
         let target_dir = if single_dir { items[0].clone() } else { dir.clone() };
-        // (no terminal rows where no terminal can start, as in the right-click menu)
         let mut extra = extra;
+        // the rows switched off in Settings › Context menu stay off here too (issue 620)
+        let mp = cx.global::<crate::settings::Settings>().menu.clone();
+        extra.retain(|i| classic_extra_shown(i.id, background, &mp));
+        // (no terminal rows where no terminal can start, as in the right-click menu)
         if !crate::ctx_menu::can_open_terminal(&target_dir) {
             extra.retain(|i| i.id != MENU_TERMINAL && i.id != MENU_TERMINAL_ADMIN);
         }
@@ -1187,6 +1326,12 @@ impl FolderView {
                     crate::status_center::extract_to(cx, tag_items.clone(), to);
                 }
                 MenuOutcome::Custom(MENU_EXTRACT_PICK) => crate::status_center::extract_pick(cx, tag_items.clone()),
+                MenuOutcome::Custom(MENU_HYPERDOWNLOAD) => {
+                    if let Some(file) = tag_items.first() {
+                        let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                        crate::hyperdownload::download_torrent(file.clone(), dir, cx)
+                    }
+                }
                 MenuOutcome::Custom(id @ (MENU_ZIP | MENU_7Z)) => {
                     let format = if id == MENU_ZIP { rf_archive::Format::Zip } else { rf_archive::Format::SevenZ };
                     if let Some(first) = tag_items.first() {
@@ -1474,8 +1619,91 @@ impl FolderView {
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
     use super::{Flattened, fileops, flatten, reflatten, unflatten};
+    use super::{
+        MENU_7Z, MENU_BULK_RENAME, MENU_COPY_PATH, MENU_EXTRACT_HERE, MENU_EXTRACT_PICK, MENU_EXTRACT_SMART, MENU_EXTRACT_TO,
+        MENU_NEW_FOLDER, MENU_NEW_TAB, MENU_NEW_TEXT, MENU_OPEN_LOCATION, MENU_OTHER_COPY, MENU_OTHER_MOVE, MENU_OTHER_OPEN, MENU_PASTE,
+        MENU_PIN, MENU_SHELF, MENU_TAGS, MENU_TERMINAL, MENU_TERMINAL_ADMIN, MENU_ZIP, classic_extra_shown,
+    };
+    use crate::settings::MenuPrefs;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    const ITEMS: [u32; 18] = [
+        MENU_OPEN_LOCATION,
+        MENU_NEW_TAB,
+        MENU_PIN,
+        MENU_TERMINAL,
+        MENU_TERMINAL_ADMIN,
+        MENU_COPY_PATH,
+        MENU_BULK_RENAME,
+        MENU_EXTRACT_HERE,
+        MENU_EXTRACT_SMART,
+        MENU_EXTRACT_TO,
+        MENU_EXTRACT_PICK,
+        MENU_ZIP,
+        MENU_7Z,
+        MENU_TAGS,
+        MENU_SHELF,
+        MENU_OTHER_OPEN,
+        MENU_OTHER_COPY,
+        MENU_OTHER_MOVE,
+    ];
+    const BACKGROUND: [u32; 6] = [MENU_NEW_FOLDER, MENU_NEW_TEXT, MENU_PASTE, MENU_TERMINAL, MENU_TERMINAL_ADMIN, MENU_COPY_PATH];
+
+    fn shown(ids: &[u32], background: bool, mp: &MenuPrefs) -> Vec<u32> {
+        ids.iter().copied().filter(|&id| classic_extra_shown(id, background, mp)).collect()
+    }
+
+    fn all_off() -> MenuPrefs {
+        MenuPrefs {
+            open_in_new_tab: false,
+            open_in_new_window: false,
+            copy_path: false,
+            create_shortcut: false,
+            pin: false,
+            compress: false,
+            tags: false,
+            select: false,
+            shelf: false,
+            terminal: false,
+            ..MenuPrefs::default()
+        }
+    }
+
+    /// Issue 620: with "Always the classic Windows menu" on, the rows switched off in Settings › Context menu were still added.
+    #[test]
+    fn classic_menu_follows_menu_prefs() {
+        let on = MenuPrefs::default();
+        assert_eq!(shown(&ITEMS, false, &on), ITEMS.to_vec());
+        assert_eq!(shown(&BACKGROUND, true, &on), BACKGROUND.to_vec());
+
+        // everything off: only the rows that have no switch of their own stay (as in our right-click menu)
+        let off = all_off();
+        assert_eq!(shown(&ITEMS, false, &off), vec![MENU_OPEN_LOCATION, MENU_BULK_RENAME, MENU_OTHER_OPEN, MENU_OTHER_COPY, MENU_OTHER_MOVE]);
+        // the background's terminal and copy-path rows have no switch in our menu either
+        assert_eq!(shown(&BACKGROUND, true, &off), BACKGROUND.to_vec());
+
+        // one switch at a time takes away its own rows only
+        let one = |f: fn(&mut MenuPrefs)| {
+            let mut mp = MenuPrefs::default();
+            f(&mut mp);
+            ITEMS.iter().copied().filter(|&id| !classic_extra_shown(id, false, &mp)).collect::<Vec<_>>()
+        };
+        assert_eq!(one(|m| m.open_in_new_tab = false), vec![MENU_NEW_TAB]);
+        assert_eq!(one(|m| m.pin = false), vec![MENU_PIN]);
+        assert_eq!(one(|m| m.terminal = false), vec![MENU_TERMINAL, MENU_TERMINAL_ADMIN]);
+        assert_eq!(one(|m| m.copy_path = false), vec![MENU_COPY_PATH]);
+        assert_eq!(
+            one(|m| m.compress = false),
+            vec![MENU_EXTRACT_HERE, MENU_EXTRACT_SMART, MENU_EXTRACT_TO, MENU_EXTRACT_PICK, MENU_ZIP, MENU_7Z]
+        );
+        assert_eq!(one(|m| m.tags = false), vec![MENU_TAGS]);
+        assert_eq!(one(|m| m.shelf = false), vec![MENU_SHELF]);
+        // switches the classic menu has no row for change nothing
+        assert!(one(|m| m.open_in_new_window = false).is_empty());
+        assert!(one(|m| m.create_shortcut = false).is_empty());
+        assert!(one(|m| m.select = false).is_empty());
+    }
 
     fn tree(root: &std::path::Path) {
         std::fs::create_dir_all(root.join("Gün1/derin")).unwrap();

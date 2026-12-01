@@ -1,4 +1,4 @@
-# Velopack 1.2.161, vendored with one change
+# Velopack 1.2.161, vendored with two changes
 
 This is the `velopack` crate 1.2.161 from crates.io (MIT, https://github.com/velopack/velopack), used through
 `[patch.crates-io]` in the workspace's Cargo.toml.
@@ -8,5 +8,9 @@ that is Windows' own certificate store and policy, instead of only the roots bui
 a filter or a company network that adds its own root certificate to Windows, the update check failed with "invalid peer
 certificate: UnknownIssuer" (rustyfiles issue 121). `Cargo.toml` turns on ureq's `platform-verifier` feature for it.
 
-To move to a newer Velopack: copy the new crate here and make the same change again (or drop this folder and the patch line
+To move to a newer Velopack: copy the new crate here and make the same changes again (or drop this folder and the patch line
 if Velopack lets the TLS roots be chosen by then).
+
+The second change, in `src/manager.rs` (`download_and_apply_delta_updates`): each delta package's download progress is
+passed on into the overall progress (0-70 %) instead of `None`. A single delta showed 0 % until it had arrived, minutes on a slow
+line (a Discord report: "stuck at 0% for ~10 minutes, then suddenly ready").

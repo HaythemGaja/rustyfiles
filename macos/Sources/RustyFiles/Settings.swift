@@ -212,11 +212,12 @@ enum AppSettings {
         Palette.invalidate()
     }
 
-    /// The window and content washes for the surface value, as theme.rs `glass_washes`: 50 is
-    /// dark 0.18 / 0.22, light 0.20 / 0.35; 100 the Mica strength; 0 none; straight lines between.
-    /// Off glass the washes are the full strength the Windows app gives Mica (100).
+    /// The window and content washes for the surface value, as theme.rs `glass_washes`: dark keeps
+    /// 0.18 / 0.22 at 50 and 0.40 / 0.45 at 100; light uses a stronger veil (0.62 / 0.78 at 50,
+    /// 0.85 / 0.92 at 100) because macOS Liquid Glass is much clearer than Windows Mica and dark
+    /// text needs a bright surface behind it over dark wallpapers. Off glass, full strength (100).
     static func washes(dark: Bool) -> (window: CGFloat, content: CGFloat) {
-        let (w50, c50, w100, c100): (CGFloat, CGFloat, CGFloat, CGFloat) = dark ? (0.18, 0.22, 0.40, 0.45) : (0.20, 0.35, 0.30, 0.50)
+        let (w50, c50, w100, c100): (CGFloat, CGFloat, CGFloat, CGFloat) = dark ? (0.18, 0.22, 0.40, 0.45) : (0.62, 0.78, 0.85, 0.92)
         let v = CGFloat(isGlass ? surfaceWash : 100)
         if v <= 50 {
             let t = v / 50

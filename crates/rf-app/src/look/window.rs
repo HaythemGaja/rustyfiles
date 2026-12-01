@@ -302,7 +302,15 @@ impl LookWindow {
             let w = rf_win::look::win::work_area_of(self.hwnd);
             let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
             let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
-            let old = Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 };
+            // The window as `set_rect` places it: its OUTER rectangle. GPUI's bounds are the client area (WM_MOVE / WM_SIZE), which
+            // lacks the invisible resize border at the bottom, so its middle lay a few pixels above the window's: every picture moved
+            // the window up by that much, until it reached the top edge and snapped to it (a Discord report, 1.0.5: "it glues to the
+            // top and sticks", issue 178 again).
+            let scale = window.scale_factor();
+            let old = match rf_win::window::rect(self.hwnd) {
+                Some((r, _)) => Rect { x: r[0] as f32 / scale, y: r[1] as f32 / scale, w: (r[2] - r[0]) as f32 / scale, h: (r[3] - r[1]) as f32 / scale },
+                None => Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 },
+            };
             let r = geometry::relocate(old, size, work);
             self.resizing_until = Some(std::time::Instant::now() + Duration::from_millis(400));
             // Not from inside this update: SetWindowPos delivers the new size at once, while the

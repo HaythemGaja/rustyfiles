@@ -127,8 +127,11 @@ final class RootView: FlippedView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-        subviews.forEach { $0.needsDisplay = true }
+        func redraw(_ v: NSView) {
+            v.needsDisplay = true
+            v.subviews.forEach(redraw)
+        }
+        redraw(self)
     }
 }
 

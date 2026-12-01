@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -90,7 +90,7 @@ pub fn open_with(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: bool, 
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(w), px(h)), cx))),
         display_id: display,
         window_min_size: Some(size(px(420.), px(460.))),
-        window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
         ..TitleBar::window_options()
     };
     match gpui_kit::open_window(options, cx, move |window, cx| {
@@ -803,6 +803,9 @@ impl PropsView {
             _ => None,
         };
         let label = self.label_now(cx);
+        // a mapped network drive's share: its name is changed as Explorer's Rename does, not on the server (issue 729)
+        let network_share =
+            self.drive.as_ref().filter(|d| d.kind == rf_win::drives::DriveKind::Network).and_then(|d| rf_win::drives::share_of(d.letter));
         let cancel = self.cancel.clone();
         self.busy = true;
         self.error = None;
@@ -861,7 +864,12 @@ impl PropsView {
             if let Some((was, now)) = &desc {
                 rf_win::props::set_editable(&paths[0], was, now).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
             }
-            if let Some(l) = &label {
+            if let Some(l) = &label
+                && let Some(share) = &network_share
+            {
+                rf_win::drives::set_mapped_label(share, l).map_err(|e| named(&paths[0], &e))?;
+                rf_win::shell::notify_updated(&paths[0]);
+            } else if let Some(l) = &label {
                 // (a fixed drive needs an administrator: Windows says "access denied", we never elevate)
                 rf_win::volume::set_label(&paths[0], l).map_err(|e| match e.kind() {
                     std::io::ErrorKind::PermissionDenied => t!("Bu sürücünün etiketini değiştirmek yönetici izni ister").to_string(),
@@ -922,6 +930,7 @@ impl PropsView {
                             if let Some(d) = &mut v.drive {
                                 d.label = l;
                             }
+                            crate::workspace::refresh_places_everywhere(cx);
                         }
                         if close {
                             window.remove_window();
@@ -2056,7 +2065,7 @@ fn text_field(p: &Palette, input: &Entity<InputState>) -> AnyElement {
         .bg(p.content_bg)
         .border_1()
         .border_color(p.border)
-        .child(Input::new(input).appearance(false))
+        .child(crate::text_menu::input(input).appearance(false))
         .into_any_element()
 }
 

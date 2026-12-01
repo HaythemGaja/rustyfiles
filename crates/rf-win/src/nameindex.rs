@@ -505,6 +505,12 @@ pub fn default_excluded_names() -> &'static [&'static str] {
 }
 
 pub fn skipped(dir: &Path) -> bool {
+    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
+    skipped_by_rule(dir) || dir.join("CACHEDIR.TAG").exists()
+}
+
+/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
+fn skipped_by_rule(dir: &Path) -> bool {
     let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
     if SKIP_NAMES.contains(&name.as_str()) {
         return true;
@@ -518,11 +524,7 @@ pub fn skipped(dir: &Path) -> bool {
             }
         }
     }
-    if name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy())) {
-        return true;
-    }
-    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
-    dir.join("CACHEDIR.TAG").exists()
+    name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
 }
 
 fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
@@ -674,6 +676,63 @@ impl Index {
         ix.journal = journal;
         // ids reserved by a cancelled walk but never filled stay removed
         ix.removed = ix.flags.iter().filter(|&&f| f & REMOVED != 0).count();
+        ix.index_dirs();
+        ix.shrink();
+        ix
+    }
+
+    /// The index of a whole NTFS volume from its MFT ([`crate::mft::read_volume`]): the same entries a walk of `root` (the volume's
+    /// root folder, `C:\`) finds, the same folders left out, in a fraction of the time. `journal` is the change journal's position
+    /// taken before the table was read (what changed while reading is read again).
+    ///
+    /// Left out besides what a walk leaves out: the file system's own files (`$MFT`, `$Extend` and what is in it; records below 16), which
+    /// listing a folder does not show either. Reparse points (junctions, links) are listed but not followed, as by the walk; the MFT
+    /// knows nothing below them anyway.
+    pub fn from_mft(root: &Path, t: &crate::mft::Table, journal: Option<(u64, i64)>, cancel: &AtomicBool) -> Index {
+        const ROOT_RECORD: u32 = 5;
+        const FIRST_USER_RECORD: u32 = 16;
+        let mut ix = Index::empty(root.to_path_buf());
+        ix.journal = journal;
+        let (starts, order) = t.children();
+        let kids = |rec: u32| -> &[u32] {
+            let r = rec as usize;
+            if r + 1 >= starts.len() {
+                return &[];
+            }
+            &order[starts[r] as usize..starts[r + 1] as usize]
+        };
+        if t.entries.get(ROOT_RECORD as usize).is_some_and(|e| e.used()) {
+            ix.frn.insert(t.file_id(ROOT_RECORD), 0);
+        }
+        // folders in the order they were added: parents come before their children, as the walk leaves them
+        let mut queue = std::collections::VecDeque::from([(ROOT_RECORD, 0u32)]);
+        let mut seen_dirs = vec![false; t.entries.len()];
+        while let Some((rec, id)) = queue.pop_front() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            for &k in kids(rec) {
+                let l = &t.links[k as usize];
+                if l.record == rec || l.record < FIRST_USER_RECORD {
+                    continue;
+                }
+                let Some(e) = t.entries.get(l.record as usize).filter(|e| e.used()) else { continue };
+                let mut f = flags_of(e.attrs) & !DIR;
+                if e.dir() {
+                    f |= DIR;
+                }
+                let child = ix.push(id, t.name(l), f);
+                if e.dir() && f & REPARSE == 0 && !std::mem::replace(&mut seen_dirs[l.record as usize], true) {
+                    ix.frn.insert(t.file_id(l.record), child);
+                    let path = ix.path(child);
+                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case("CACHEDIR.TAG"));
+                    // the folder itself is listed (it can be found by name), its contents aren't
+                    if !cache && !skipped_by_rule(&path) {
+                        queue.push_back((l.record, child));
+                    }
+                }
+            }
+        }
         ix.index_dirs();
         ix.shrink();
         ix
@@ -1656,6 +1715,55 @@ mod tests {
         assert!(!back.save_position(&file).unwrap());
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An index from a volume's MFT holds what a walk would: names in their folders, both links of a hard-linked file, folders left
+    /// out by name or as caches listed but not entered, the file system's own files left out.
+    #[test]
+    fn builds_from_the_mft_as_a_walk_would() {
+        use crate::mft::tests::{file_name_attr, make_record, std_info};
+        use crate::mft::{ATTR_FILE_NAME, ATTR_STANDARD_INFORMATION, FLAG_DIRECTORY, FLAG_IN_USE, Table, fixup, parse_record};
+        const D: u16 = FLAG_IN_USE | FLAG_DIRECTORY;
+        let mut t = Table::default();
+        for (number, flags, attrs, names) in [
+            (5u64, D, 0x16, vec![(5u64, ".")]),
+            (11, D, 0x06, vec![(5, "$Extend")]),
+            (20, D, 0x10, vec![(5, "Proje")]),
+            (21, FLAG_IN_USE, 0x20, vec![(20, "main.rs")]),
+            (22, D, 0x10, vec![(20, "node_modules")]),
+            (23, FLAG_IN_USE, 0x20, vec![(22, "x.js")]),
+            (24, FLAG_IN_USE, 0x22, vec![(5, "Rapor.pdf")]),
+            (25, FLAG_IN_USE, 0x20, vec![(5, "a.txt"), (20, "a.txt")]),
+            (26, D, 0x10, vec![(5, "cache")]),
+            (27, FLAG_IN_USE, 0x20, vec![(26, "CACHEDIR.TAG")]),
+            (28, FLAG_IN_USE, 0x20, vec![(26, "big.o")]),
+            (29, 0, 0x20, vec![(5, "deleted.txt")]),
+        ] {
+            let mut a = vec![(ATTR_STANDARD_INFORMATION, std_info(0, 0, attrs))];
+            a.extend(names.iter().map(|(p, n)| (ATTR_FILE_NAME, file_name_attr(*p, n, 1))));
+            let mut rec = make_record(flags, 0, &a);
+            assert!(fixup(&mut rec, 512));
+            if let Some(r) = parse_record(&rec, number) {
+                t.add(r);
+            }
+        }
+        let root = PathBuf::from("Z:\\");
+        let ix = Index::from_mft(&root, &t, Some((1, 2)), &AtomicBool::new(false));
+        // the root, Proje, main.rs, node_modules, Rapor.pdf, a.txt twice, cache
+        assert_eq!(ix.live(), 8);
+        assert_eq!(ix.search("a.txt", None, false, 10).unwrap(), [root.join("a.txt"), root.join("Proje").join("a.txt")]);
+        assert_eq!(ix.search("main", None, false, 10).unwrap(), [root.join("Proje").join("main.rs")]);
+        assert!(ix.search("x.js", None, false, 10).unwrap().is_empty(), "inside a folder left out");
+        assert!(ix.search("big", None, false, 10).unwrap().is_empty(), "inside a cache folder");
+        assert_eq!(ix.search("cache", None, false, 10).unwrap(), [root.join("cache")], "the cache folder itself is found");
+        assert!(ix.search("Extend", None, true, 10).unwrap().is_empty(), "the file system's own files");
+        assert!(ix.search("deleted", None, true, 10).unwrap().is_empty(), "a free record");
+        assert!(ix.search("Rapor", None, false, 10).unwrap().is_empty(), "hidden");
+        assert_eq!(ix.search("Rapor", None, true, 10).unwrap().len(), 1);
+        assert_eq!(ix.journal(), Some((1, 2)));
+        assert_eq!(ix.frn.get(&t.file_id(20)), ix.node_of(&root.join("Proje")).as_ref());
+        // parents before children, as compaction expects
+        assert!((1..ix.parent.len()).all(|i| (ix.parent[i] as usize) < i));
     }
 
     #[test]

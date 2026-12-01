@@ -45,6 +45,10 @@ pub struct RightIsland {
     /// What the host's layout last said this island holds (the bell may be gone on a narrow secondary monitor).
     content: Content,
     lines: ClockLines,
+    /// The clock shows the seconds (`dock_clock_seconds`), as the island last read the setting.
+    seconds: bool,
+    /// The task that keeps the clock on time; replaced (and so ended) when `seconds` changes.
+    clock_task: Option<Task<()>>,
     reported: f32,
     /// What the tray strip adds to the island's width (logical px; 0 without one).
     tray_extra: f32,
@@ -93,17 +97,6 @@ const LANG_ROUND: Duration = Duration::from_secs(10);
 impl RightIsland {
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, lines: ClockLines, content: Content, cx: &mut Context<Self>) -> Self {
         let reported = if mon.is_home() { plan::right_width(&lines) } else { plan::right_width_secondary(plan::clock_width(&lines), content.bell) };
-        // the clock follows the wall clock: one wake-up per minute, a moment after the minute changes
-        cx.spawn(async move |this, cx| {
-            loop {
-                let wait = clock::ms_until_next_minute(&clock::local_time());
-                cx.background_executor().timer(Duration::from_millis(u64::from(wait) + 50)).await;
-                if this.update(cx, |me, cx| me.refresh_clock(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         // The island's own safe-removal button (the user asked for it and for Windows Security beside the network and volume
         // symbols, as ours and not as Windows' notification icons, which reach a taskbar that is not Explorer's only by luck). It is
         // there while a removable drive holds a volume and opens OUR panel with the drives (`eject_view.rs`). The drives are read
@@ -146,7 +139,34 @@ impl RightIsland {
             })
             .detach();
         }
-        RightIsland { glass, mon, content, lines, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None }
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None };
+        island.start_clock(cx);
+        island
+    }
+
+    /// The clock follows the wall clock: one wake-up per minute (per second when it shows the seconds), a moment after it changes.
+    fn start_clock(&mut self, cx: &mut Context<Self>) {
+        let seconds = self.seconds;
+        self.clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let now = clock::local_time();
+                let wait = if seconds { super::cal_view::ms_to_next_second(now.millisecond) + 5 } else { u64::from(clock::ms_until_next_minute(&now)) + 50 };
+                cx.background_executor().timer(Duration::from_millis(wait)).await;
+                if this.update(cx, |me, cx| me.refresh_clock(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The settings were read again: the seconds may have been switched on or off.
+    pub fn clock_setting_changed(&mut self, cx: &mut Context<Self>) {
+        let seconds = clock_seconds_on(cx);
+        if seconds != self.seconds {
+            self.seconds = seconds;
+            self.start_clock(cx);
+            self.refresh_clock(cx);
+        }
     }
 
     /// The input language was read: the button follows it. A reading without a window in front keeps the name that was shown.
@@ -317,9 +337,9 @@ impl RightIsland {
         std::mem::replace(&mut self.content, content) != content
     }
 
-    /// Reads the time and the user's formats again (a minute went by, or the system time or zone changed).
+    /// Reads the time and the user's formats again (a minute or a second went by, or the system time or zone changed).
     pub fn refresh_clock(&mut self, cx: &mut Context<Self>) {
-        let lines = clock::system_lines();
+        let lines = clock::system_lines(self.seconds);
         if lines != self.lines {
             self.lines = lines;
             let w = self.wanted_width(cx);
@@ -584,6 +604,11 @@ fn open_notifications(mon: MonId, cx: &mut App) {
     } else {
         rf_win::dock::triggers::notification_center();
     }
+}
+
+/// The setting "Saatte saniyeleri göster".
+pub fn clock_seconds_on(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).

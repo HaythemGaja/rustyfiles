@@ -590,6 +590,9 @@ final class FerryQuestionView: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         guard let question else { return }
         let p = Palette.of(self)
+        if !p.dark && AppSettings.isGlass {
+            Draw.roundedRect(bounds, radius: 16, fill: p.cardBg.withAlphaComponent(0.78))
+        }
         var y: CGFloat = 16
         Draw.icon("send", in: NSRect(x: 16, y: y, width: 16, height: 18), size: 16, color: p.accent)
         Draw.text("Ferry", in: NSRect(x: 16 + 16 + 8, y: y, width: 100, height: 18), font: Metrics.textXs, color: p.textSecondary)

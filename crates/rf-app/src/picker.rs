@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::Location;
@@ -82,8 +82,23 @@ impl Drop for PickSession {
     }
 }
 
+/// Whether `pipe` is a dialog's pipe as the dialog DLL names it: `\\.\pipe\rustyfiles-pick-` and then only letters, digits and dashes.
+/// Anything else is not opened (a private security report: `--pick \\host\share\x` opened a file on another PC, sending it this user's
+/// credentials, and any local path could be opened).
+fn is_pick_pipe(pipe: &str) -> bool {
+    const PREFIX: &str = r"\\.\pipe\rustyfiles-pick-";
+    pipe.len() > PREFIX.len()
+        && pipe.len() < 200
+        && pipe[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
 pub fn begin(pipe: String, cx: &mut App) {
+    if !is_pick_pipe(&pipe) {
+        log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
+        return;
+    }
     let task = cx.background_spawn(async move {
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
         let req: Request = read_msg(&mut f)?;
@@ -270,6 +285,15 @@ fn picker_size_for(kept: Option<[u16; 2]>, screen: Size<Pixels>) -> Size<Pixels>
 
 #[cfg(test)]
 mod size_tests {
+    #[test]
+    fn only_a_dialogs_pipe_is_opened() {
+        assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
+        assert!(!super::is_pick_pipe(r"\\host\share\x"));
+        assert!(!super::is_pick_pipe(r"C:\Users\me\secret.txt"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-..\x"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\other"));
+    }
+
     // (not `super::*`: GPUI's own `test` attribute would come with it)
     use super::picker_size_for;
     use gpui_kit::{px, size};
@@ -408,7 +432,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
             cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
             waited += ms;
             let hwnd = shown_hwnd.get();
-            if hwnd == 0 || rf_win::window::is_foreground(hwnd) {
+            if !should_retry_picker_front(hwnd, rf_win::window::foreground(), rf_win::window::app_in_front()) {
                 break;
             }
             log::info!("picker: not in front after {ms} ms, bringing it forward");
@@ -435,8 +459,9 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
                 break;
             }
             // For the first seconds, whoever puts the app back over the picker (the app's own
-            // activation, a late show) is answered: the picker goes back above it.
-            if owner != 0 && t <= 3_000 && rf_win::window::is_above(hwnd, owner) == Some(false) {
+            // activation, a late show) is answered: the picker goes back above it — unless another
+            // window of ours (such as a newly opened main window, issue 658) now holds the front.
+            if owner != 0 && t <= 3_000 && !rf_win::window::app_in_front() && rf_win::window::is_above(hwnd, owner) == Some(false) {
                 dialog_log(&format!("app picker at {t} ms: under its owner again, raised"));
                 raise_off_thread(hwnd);
             }
@@ -455,6 +480,27 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
+/// Stops once the picker itself or another window of our own process (such as a newly opened
+/// RustyFiles window from "Open in New Window", issue 658) already holds the foreground.
+fn should_retry_picker_front(picker_hwnd: isize, front_hwnd: isize, front_is_our_app: bool) -> bool {
+    picker_hwnd != 0 && front_hwnd != picker_hwnd && !front_is_our_app
+}
+
+#[cfg(test)]
+mod front_retry_tests {
+    use super::should_retry_picker_front;
+
+    #[test]
+    fn stops_retrying_once_picker_or_another_rustyfiles_window_is_in_front() {
+        assert!(!should_retry_picker_front(0, 100, false), "invalid picker hwnd");
+        assert!(!should_retry_picker_front(42, 42, true), "picker itself is foreground");
+        assert!(!should_retry_picker_front(42, 99, true), "another RustyFiles window is foreground");
+        assert!(should_retry_picker_front(42, 99, false), "host app or another app is foreground");
+        assert!(should_retry_picker_front(42, 0, false), "nothing is foreground");
+    }
 }
 
 /// Raises the picker above its owner on a short-lived thread: the owner moves with it, and a
@@ -743,7 +789,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .bg(p.hover)
         .border_1()
         .border_color(p.border)
-        .child(div().flex_1().min_w_0().child(Input::new(&s.name).appearance(false).prefix(prefix)));
+        .child(div().flex_1().min_w_0().child(crate::text_menu::input(&s.name).appearance(false).prefix(prefix)));
     let action_row = h_flex()
         .w_full()
         .gap_3()

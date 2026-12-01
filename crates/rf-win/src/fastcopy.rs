@@ -486,8 +486,20 @@ unsafe extern "system" fn on_chunk(msg: *const COPYFILE2_MESSAGE, ctx: *const co
     if ctx.run.cancelled() { COPYFILE2_PROGRESS_CANCEL } else { COPYFILE2_PROGRESS_CONTINUE }
 }
 
+/// A handle on `src` held while it is copied, that lets it be read and written but not deleted, moved or renamed: issue 608, a
+/// source deleted mid-copy (CopyFile2 lets it go) was copied on to the end and only then reported missing. Now deleting it says it is
+/// in use, as Explorer does while it copies a file. It has read access, never used: a handle with attributes access alone keeps no
+/// sharing, so it would hold nothing. `None` when it can't be had, and the copy goes on without it.
+fn hold_source(src: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(src).ok()
+}
+
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
 fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> windows::core::Result<()> {
+    // (let go when this returns: a move deletes the source after it)
+    let _held = hold_source(src);
     let (s, d) = (long_path(src), long_path(dst));
     // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
     // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
@@ -1144,7 +1156,8 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
     }
     let next = AtomicUsize::new(0);
     let bad = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    // (reading both copies back: as many at once as the copy itself took, a spinning disk one)
+    let threads = pairs.first().map_or(2, |(a, b)| threads_for(std::slice::from_ref(a), b)).min(8);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
@@ -1246,8 +1259,9 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     root(a).is_some() && root(a) == root(b)
 }
 
-/// Parallel copies pay off on SSDs; a spinning disk on either side only seeks more with
-/// many at once, and network shares and USB sticks like a moderate number.
+/// Parallel copies pay off on SSDs. A spinning disk on either side copies ONE file at a time: two at once already make its head
+/// jump between them, and the copy turns from sequential into random reads (issue 679: an HDD and an HDD-backed NAS were much slower
+/// than Explorer). Network shares (whose disks we can't ask about) and USB sticks take two.
 fn threads_for(sources: &[PathBuf], dest: &Path) -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let paths = sources.iter().map(PathBuf::as_path).chain(std::iter::once(dest));
@@ -1260,13 +1274,13 @@ fn threads_for(sources: &[PathBuf], dest: &Path) -> usize {
             continue;
         }
         match crate::drives::seek_penalty(p) {
-            Some(true) => return 2,
+            Some(true) => return 1,
             Some(false) => {}
             None => slow = true,
         }
         slow |= crate::drives::is_removable(p);
     }
-    if slow { 4 } else { cores.clamp(4, 16) }
+    if slow { 2 } else { cores.clamp(4, 16) }
 }
 
 /// The drive (`C:`) or share (`\\server\share`) a path is on, to ask about each once.
@@ -1292,6 +1306,25 @@ fn local_fs(p: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue 608: while a file is copied it can't be deleted or renamed away, and can still be read and copied.
+    #[test]
+    fn a_file_being_copied_cannot_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("rf-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.bin");
+        std::fs::write(&src, vec![7u8; 4096]).unwrap();
+        let held = hold_source(&src).expect("held");
+        assert_eq!(std::fs::remove_file(&src).unwrap_err().raw_os_error(), Some(32), "in use");
+        assert!(std::fs::rename(&src, dir.join("b.bin")).is_err());
+        assert_eq!(std::fs::read(&src).unwrap().len(), 4096);
+        let (s, d) = (long_path(&src), long_path(&dir.join("c.bin")));
+        unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), None) }.unwrap();
+        drop(held);
+        std::fs::remove_file(&src).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn volume_keys_group_by_drive_and_share() {
         use super::volume_key;

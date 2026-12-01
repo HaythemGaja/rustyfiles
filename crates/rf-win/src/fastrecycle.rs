@@ -110,6 +110,19 @@ fn now_filetime() -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
 }
 
+/// Whether `p` is a link or junction (a reparse point), not a plain folder.
+fn is_reparse(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(p).map_or(true, |m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// Whether a bin folder's owner (`owner`, a SID string) is the user it belongs to (`user`), the system or the Administrators group:
+/// what Windows sets. An unknown owner is refused.
+fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
+    matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
+}
+
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
 /// `paths` come back) when the drive or the bin is not one this way is sure for.
@@ -123,6 +136,14 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     let bin = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
     if !bin.is_dir() {
         // (Windows makes it, with its own permissions, the first time something is recycled: that time the engine does it)
+        return all();
+    }
+    // The bin must be the one Windows made for this user: neither it nor `$Recycle.Bin` a link to elsewhere, and owned by this user
+    // (or the system). A private security report: another local user who made or replaced that folder first
+    // would have had the recycled items renamed into a folder they control. Otherwise everything goes the shell's way.
+    let top = PathBuf::from(format!(r"{root}$Recycle.Bin"));
+    if is_reparse(&top) || is_reparse(&bin) || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid) {
+        log::warn!("recycle: the Recycle Bin folder of {root} is not the one Windows makes; the shell's engine recycles");
         return all();
     }
     let bin_lower = PathBuf::from(format!(r"{root}$recycle.bin")).to_string_lossy().to_lowercase();
@@ -197,8 +218,27 @@ fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, se
     None
 }
 
-/// Tells the Recycle Bin's views and its icon (desktop, sidebar: now full) that items came in.
-fn notify_bin() {
+/// `SHUpdateRecycleBinIcon`: Windows looks at the bins again and sets the bin's full / empty state, which the desktop's icon and
+/// the bin's "Empty Recycle Bin" command read. The shell's own recycle calls it. shell32.dll exports it by name, but neither the
+/// `windows` crate nor the SDK's shell32.lib has it, so it is looked up at run time.
+fn update_bin_icon() {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::{s, w};
+    unsafe {
+        let module = GetModuleHandleW(w!("shell32.dll")).or_else(|_| LoadLibraryW(w!("shell32.dll")));
+        let Ok(module) = module else { return };
+        if let Some(f) = GetProcAddress(module, s!("SHUpdateRecycleBinIcon")) {
+            let f: unsafe extern "system" fn() = std::mem::transmute(f);
+            f();
+        }
+    }
+}
+
+/// Tells the Recycle Bin's views and its icon (desktop, sidebar) that items came in or went out. Without the icon update File
+/// Explorer kept showing an empty bin, with "Empty Recycle Bin" greyed out, after items had come in our way while it was empty
+/// (Reddit, 2026-11-30: the change notifications alone did not do it).
+pub(crate) fn notify_bin() {
+    update_bin_icon();
     use windows::Win32::UI::Shell::{FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderIDList};
     if let Ok(pidl) = unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None) } {
         unsafe {
@@ -218,6 +258,44 @@ fn notify_gone(p: &Path, is_dir: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// Reddit, 2026-11-30: after the icon update the bin's state in the registry (which the desktop icon and "Empty Recycle Bin"
+    /// follow) is what Windows' own count says: full when it holds something, empty when not.
+    #[test]
+    fn the_bins_icon_state_follows_its_content_after_an_update() {
+        use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+        super::update_bin_icon();
+        let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        unsafe { SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut q) }.unwrap();
+        let key = windows_registry::CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon")
+            .unwrap();
+        let (now, full, empty) = (key.get_string("").unwrap(), key.get_string("full").unwrap(), key.get_string("empty").unwrap());
+        assert_eq!(now.to_lowercase(), if q.i64NumItems > 0 { full } else { empty }.to_lowercase(), "{} items", q.i64NumItems);
+    }
+
+    /// a private security report: only a bin owned by its user (or the system) is used directly.
+    #[test]
+    fn only_a_bin_of_the_user_or_the_system_is_used() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(super::owned_by_user_or_system(Some(me), me));
+        assert!(super::owned_by_user_or_system(Some("S-1-5-18"), me));
+        assert!(super::owned_by_user_or_system(Some("S-1-5-32-544"), me));
+        assert!(!super::owned_by_user_or_system(Some("S-1-5-21-1-2-3-1002"), me), "another user's folder");
+        assert!(!super::owned_by_user_or_system(None, me), "an owner that cannot be read");
+    }
+
+    /// This user's own bin on the system drive passes the checks (when it exists).
+    #[test]
+    fn this_users_own_bin_passes() {
+        let Some(sid) = crate::dock::startuser::current_sid() else { return };
+        let bin = std::path::PathBuf::from(format!(r"C:\$Recycle.Bin\{sid}"));
+        if !bin.is_dir() {
+            return;
+        }
+        assert!(!super::is_reparse(&bin) && !super::is_reparse(std::path::Path::new(r"C:\$Recycle.Bin")));
+        assert!(super::owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid), "{:?}", crate::security::owner_sid(&bin));
+    }
+
     use super::*;
 
     /// The record as Windows writes it: version 2, the size, the time, the length with the NUL, the path with the NUL.

@@ -139,6 +139,45 @@ fn open_url(url: String) {
     });
 }
 
+/// HyperDownload's folder for what the browsers hand it (HyperDownload issues 1 and 3). The browser's helper reads it from
+/// `host.json`, written again at each change, so it holds from the next download on.
+fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
+    let s = cx.global::<crate::settings::Settings>();
+    let custom = !s.hd_downloads.trim().is_empty();
+    let shown = crate::hyperdownload::download_folder(s).map(|d| d.display().to_string()).unwrap_or_default();
+    card(
+        p,
+        L::FolderDown,
+        t!("İndirme klasörü"),
+        Some(shown.as_str()),
+        h_flex()
+            .gap_2()
+            .children(custom.then(|| {
+                button("hd-downloads-reset", p, t!("Varsayılan"), |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_downloads.clear());
+                    crate::hyperdownload::register_host();
+                })
+            }))
+            .child(button("hd-downloads", p, t!("Değiştir…"), |_, cx| {
+                let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+                let title = t!("İndirmelerin klasörünü seçin");
+                rf_win::sta::run(move |owner| {
+                    let _ = tx.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Folder));
+                });
+                cx.spawn(async move |cx| {
+                    if let Ok(Some(path)) = rx.await {
+                        let _ = cx.update(|cx| {
+                            crate::settings::update(cx, |s| s.hd_downloads = path.to_string_lossy().into_owned());
+                            crate::hyperdownload::register_host();
+                        });
+                    }
+                })
+                .detach();
+            }))
+            .into_any_element(),
+    )
+}
+
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     if state(cx).manifest.is_none() {
         load(cx);
@@ -229,6 +268,9 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             (None, None) => div().into_any_element(),
         };
         out.push(card(p, L::Download, &info.name, Some(&desc), control));
+        if id == crate::hyperdownload::ID && have.is_some() {
+            out.push(download_folder_card(p, cx));
+        }
         let source = info.source.clone();
         if !source.is_empty() {
             out.push(

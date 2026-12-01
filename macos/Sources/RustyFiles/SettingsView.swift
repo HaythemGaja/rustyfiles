@@ -450,7 +450,7 @@ final class LiquidSwitch: HoverView {
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let track = bounds
-        let off = p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.16)
+        let off = p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.20)
         let fill = off.blended(withFraction: progress, of: p.accent) ?? p.accent
         Draw.roundedRect(track, radius: track.height / 2, fill: fill)
         let tw = track.width * 0.58, th = track.height * 0.9
@@ -512,8 +512,15 @@ final class LiquidDropdown: HoverView {
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
-        let fill = p.dark ? NSColor(white: 1, alpha: hovered ? 0.15 : 0.10) : NSColor(white: 0, alpha: hovered ? 0.10 : 0.06)
-        Draw.roundedRect(bounds, radius: bounds.height / 2, fill: fill)
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        let fill = p.dark ? NSColor(white: 1, alpha: hovered ? 0.15 : 0.10) : (hovered ? p.pressed : NSColor(white: 1, alpha: 0.78))
+        fill.setFill()
+        path.fill()
+        if !p.dark {
+            p.border.setStroke()
+            path.stroke()
+        }
         Draw.text(label, in: NSRect(x: 14, y: 0, width: bounds.width - 14 - 8 - 14 - 14, height: bounds.height), font: Metrics.textSm, color: p.text)
         Draw.icon("chevron-down", in: NSRect(x: bounds.width - 14 - 14, y: 0, width: 14, height: bounds.height), size: 14, color: p.textSecondary)
     }
@@ -571,7 +578,7 @@ final class LiquidSlider: HoverView {
         let (lo, hi) = span
         let x = lo + (hi - lo) * CGFloat(value) / 100
         let track = NSRect(x: lo, y: 10, width: hi - lo, height: 4)
-        Draw.roundedRect(track, radius: 2, fill: p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.14))
+        Draw.roundedRect(track, radius: 2, fill: p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.18))
         Draw.roundedRect(NSRect(x: lo, y: 10, width: x - lo, height: 4), radius: 2, fill: p.accent)
         let size = dragging ? thumbHeld : thumbRest
         let thumb = NSRect(x: x - size.width / 2, y: 12 - size.height / 2, width: size.width, height: size.height)
@@ -649,7 +656,8 @@ final class PlainButton: HoverView {
         let p = Palette.of(self)
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: r, xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
-        (hovered ? p.pressed : p.hover).setFill()
+        let fill = p.dark ? (hovered ? p.pressed : p.hover) : (hovered ? p.pressed : NSColor(white: 1, alpha: 0.78))
+        fill.setFill()
         path.fill()
         p.border.setStroke()
         path.stroke()
@@ -715,7 +723,7 @@ final class AccentPicker: HoverView {
             default:
                 let selected = value == "" ? current.isEmpty : (!current.isEmpty && !isSwatch)
                 let path = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
-                p.hover.setFill()
+                (p.dark ? p.hover : NSColor(white: 1, alpha: 0.78)).setFill()
                 path.fill()
                 (selected ? p.accent : p.border).setStroke()
                 path.stroke()
@@ -787,6 +795,7 @@ final class SettingsCardView: FlippedView {
 
     private var controlSize: NSSize { control.map { $0.intrinsicContentSize.width > 0 ? $0.intrinsicContentSize : $0.frame.size } ?? .zero }
     private var textX: CGFloat { 16 + (icon != nil ? 18 + 16 : 0) }
+    var minWidth: CGFloat { textX + 120 + 16 + (controlSize.width > 0 ? controlSize.width + 16 : 0) }
     private func textWidth(_ width: CGFloat) -> CGFloat { max(width - textX - 16 - (controlSize.width > 0 ? controlSize.width + 16 : 0), 120) }
 
     private func detailHeight(_ width: CGFloat) -> CGFloat {
@@ -886,6 +895,8 @@ final class ValueLabel: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         Draw.text(text, in: bounds, font: Metrics.textSm, color: Palette.of(self).textSecondary, align: .right)
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 // MARK: - the page
@@ -916,6 +927,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         scroll.documentView = content
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
         scroll.scrollerStyle = .overlay
         [nav, scroll].forEach(addSubview)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
@@ -1114,7 +1126,12 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     private func layoutContent() {
         let avail = scroll.contentSize.width
-        let width = min(avail - 48, 980)
+        let minWidth = rows.reduce(CGFloat(0)) { acc, item in
+            if let card = item.1 as? SettingsCardView { return max(acc, card.minWidth) }
+            if let list = item.1 as? SettingsListCard { return max(acc, list.minWidth) }
+            return acc
+        }
+        let width = max(min(avail - 48, 980), minWidth)
         var y: CGFloat = 20 + titleHeight + 8
         for (_, v) in rows {
             let h: CGFloat
@@ -1128,7 +1145,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
             v.frame = NSRect(x: 24, y: y, width: width, height: h)
             y += h + 8
         }
-        content.frame = NSRect(x: 0, y: 0, width: avail, height: max(y + 24, scroll.contentSize.height))
+        content.frame = NSRect(x: 0, y: 0, width: max(avail, width + 48), height: max(y + 24, scroll.contentSize.height))
         content.needsDisplay = true
         pageTitle.stringValue = query.isEmpty ? page.title : String(localized: "Search results")
         if pageTitle.superview == nil { content.addSubview(pageTitle) }
@@ -1144,7 +1161,13 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        search.textColor = Palette.of(self).text
         needsLayout = true
+        func redraw(_ v: NSView) {
+            v.needsDisplay = true
+            v.subviews.forEach(redraw)
+        }
+        redraw(self)
     }
 }
 
@@ -1168,6 +1191,8 @@ final class SectionHeader: FlippedView {
             title, in: NSRect(x: 0, y: 20, width: bounds.width, height: bounds.height - 24),
             font: secondary ? Metrics.textSm : NSFont.systemFont(ofSize: 14, weight: .semibold), color: secondary ? p.textSecondary : p.text)
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// The page list: "Settings" (20 semibold), the search box (32, hover fill, border), then the
@@ -1216,11 +1241,13 @@ final class SettingsNavView: HoverView {
             if isSelected && !AppSettings.isGlass {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection)
                 Draw.selectionPill(in: r, accent: p.accent)
+            } else if isSelected && !p.dark {
+                Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
             }
             Draw.icon(page.icon, in: NSRect(x: r.minX + 12, y: r.minY, width: 16, height: r.height), size: 16, color: isSelected ? p.accent : p.textSecondary)
-            Draw.text(page.title, in: NSRect(x: r.minX + 12 + 16 + 12, y: r.minY, width: r.width - 52, height: r.height), font: Metrics.textSm, color: p.text)
+            Draw.text(page.title, in: NSRect(x: r.minX + 12 + 16 + 12, y: r.minY, width: r.width - 52, height: r.height), font: isSelected ? Metrics.textSmMedium : Metrics.textSm, color: p.text)
             if page.isExperimental {
                 // the "Experimental" pill: px 6, 1 px border, 10 pt secondary
                 let label = String(localized: "Experimental")
@@ -1421,10 +1448,27 @@ final class SettingsListCard: FlippedView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    var minWidth: CGFloat {
+        let rowMin = rowViews.reduce(CGFloat(0)) { acc, row in
+            let bw = row.2?.intrinsicContentSize.width ?? 0
+            return max(acc, 52 + 120 + 16 + (bw > 0 ? bw + 16 : 0))
+        }
+        return max(head.minWidth, rowMin)
+    }
+
     func height(for width: CGFloat) -> CGFloat { head.height(for: width) + CGFloat(rowViews.count) * Self.rowH + 6 }
+
+    private func applyTextColors() {
+        let p = Palette.of(self)
+        for (t, sub, _) in rowViews {
+            t.textColor = entries.isEmpty ? p.textSecondary : p.text
+            sub?.textColor = p.textSecondary
+        }
+    }
 
     override func layout() {
         super.layout()
+        applyTextColors()
         let hh = head.height(for: bounds.width)
         head.frame = NSRect(x: 0, y: 0, width: bounds.width, height: hh)
         var y = hh
@@ -1461,5 +1505,11 @@ final class SettingsListCard: FlippedView {
             c.setFill()
             NSBezierPath(ovalIn: NSRect(x: 26, y: hh + CGFloat(i) * Self.rowH + (Self.rowH - 12) / 2, width: 12, height: 12)).fill()
         }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTextColors()
+        needsDisplay = true
     }
 }

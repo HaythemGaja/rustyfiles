@@ -13,17 +13,22 @@
 /// A line between two buttons, in the saved order.
 pub const SEP: &str = "sep";
 
+/// Where the bar's right side begins: the buttons after it in the order stand at the right, before the right group (issue 405, discussion
+/// 676: "allow users to move items from the left side to the right side"). Every order has it once; by default at the end, with
+/// nothing after it.
+pub const GAP: &str = "gap";
+
 /// The left group in the ordinary look, as it always stood.
 /// (the three selection commands, issue 406, and the View menu's switches, issue 405, are off unless asked for, as Undo and Redo)
-pub const DEFAULT: [&str; 23] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "props", "edit", "terminal", "hidden", "extensions", "dual", "shelf", "refresh",
-    "undo", "redo", "selectall", "selectnone", "invertsel", "more",
+pub const DEFAULT: [&str; 26] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "props", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh",
+    "undo", "redo", "selectall", "selectnone", "invertsel", "compress", "extract", "more",
 ];
 
 /// The left group in the Windows File Explorer look (Sort and View stand in it there, Properties at its end).
-pub const DEFAULT_EXPLORER: [&str; 26] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "edit", "terminal", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
-    "redo", "selectall", "selectnone", "invertsel", SEP, "sort", "view", "more", "props",
+pub const DEFAULT_EXPLORER: [&str; 29] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
+    "redo", "selectall", "selectnone", "invertsel", "compress", "extract", SEP, "sort", "view", "more", "props",
 ];
 
 fn default_of(explorer: bool) -> &'static [&'static str] {
@@ -35,19 +40,21 @@ fn default_of(explorer: bool) -> &'static [&'static str] {
 pub fn order(saved: &[String], explorer: bool) -> Vec<String> {
     let default = default_of(explorer);
     if saved.is_empty() {
-        return default.iter().map(|s| s.to_string()).collect();
+        return default.iter().map(|s| s.to_string()).chain(Some(GAP.to_string())).collect();
     }
     let mut out: Vec<String> = Vec::new();
     for name in saved {
-        let known = name == SEP || default.contains(&name.as_str());
+        let known = name == SEP || name == GAP || default.contains(&name.as_str());
         if known && (name == SEP || !out.contains(name)) {
             out.push(name.clone());
         }
     }
-    for name in default.iter().filter(|n| **n != SEP) {
-        if !out.iter().any(|o| o == name) {
-            out.push(name.to_string());
-        }
+    // (a button the saved list does not name goes to the left side, before the gap)
+    let gap_at = out.iter().position(|o| o == GAP).unwrap_or(out.len());
+    let missing: Vec<String> = default.iter().filter(|n| **n != SEP && !out.iter().any(|o| o == *n)).map(|n| n.to_string()).collect();
+    out.splice(gap_at..gap_at, missing);
+    if !out.iter().any(|o| o == GAP) {
+        out.push(GAP.to_string());
     }
     out
 }
@@ -204,14 +211,25 @@ mod tests {
 
     #[test]
     fn an_empty_list_is_the_default_order_and_a_saved_one_keeps_every_button_once() {
-        assert_eq!(order(&[], false), s(&DEFAULT));
-        assert_eq!(order(&[], true), s(&DEFAULT_EXPLORER));
+        let with_gap = |d: &[&str]| d.iter().chain(Some(&GAP)).map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(order(&[], false), with_gap(&DEFAULT));
+        assert_eq!(order(&[], true), with_gap(&DEFAULT_EXPLORER));
         let o = order(&s(&["delete", "sep", "cut", "cut", "nonsense", "sort"]), false);
         assert_eq!(&o[..3], &s(&["delete", "sep", "cut"])[..], "the saved part, each button once, unknown names and Sort (not in this look) out");
         for name in DEFAULT.iter().filter(|n| **n != SEP) {
             assert_eq!(o.iter().filter(|x| x == name).count(), 1, "{name} once");
         }
         assert!(order(&s(&["sort"]), true).starts_with(&s(&["sort"])), "Sort is the Explorer look's");
+    }
+
+    /// Issue 405: buttons moved past the gap stand at the right; a button the saved list misses goes to the left side.
+    #[test]
+    fn the_gap_is_there_once_and_new_buttons_stay_left_of_it() {
+        let o = order(&s(&["cut", "gap", "dual", "shelf", "gap"]), false);
+        assert_eq!(o.iter().filter(|x| *x == GAP).count(), 1);
+        let gap = o.iter().position(|x| x == GAP).unwrap();
+        assert_eq!(&o[gap + 1..], &s(&["dual", "shelf"])[..], "what was after it stays after it");
+        assert!(o[..gap].iter().any(|x| x == "copy"), "a button not named goes to the left");
     }
 
     #[test]

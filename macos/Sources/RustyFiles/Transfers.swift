@@ -280,6 +280,10 @@ final class Transfer: @unchecked Sendable {
                     break
                 }
                 if kind == .move {
+                    // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
+                    guard Self.same(step.source, step.target, full: false) else {
+                        throw FileOps.Failure(message: String(localized: "The copy of “\(step.source.lastPathComponent)” does not match the original."))
+                    }
                     try fm.removeItem(at: step.source)
                     undo.append(.moves([(from: step.target, to: step.source)]))
                 } else {
@@ -342,9 +346,17 @@ final class Transfer: @unchecked Sendable {
 
     fileprivate func nextFile() { fileDone = 0 }
 
+    /// The first item copyfile could not copy (its path and why), set from the status callback (issue 712).
+    fileprivate var failure: (path: String, code: Int32)?
+
+    fileprivate func failed(_ path: String, _ code: Int32) {
+        if failure == nil { failure = (path, code) }
+    }
+
     private func copy(_ src: URL, to dst: URL, card: StatusCenter.Card) throws {
         currentCard = card
         nextFile()
+        failure = nil
         let state = copyfile_state_alloc()
         defer { copyfile_state_free(state) }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -353,8 +365,15 @@ final class Transfer: @unchecked Sendable {
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW_SRC)
         // a limit means bytes are really written: no clone
         let rc = copyfile(src.path, dst.path, state, limit > 0 ? flags & ~copyfile_flags_t(COPYFILE_CLONE) : flags)
+        let code = errno
+        // An item copyfile could not copy stops the whole copy (the callback says COPYFILE_QUIT): a move must never go on to remove a
+        // source that has no whole copy (issue 712: a file it could not read was skipped, the move was "Done" and the file was gone).
+        if let f = failure, !cancelled {
+            let name = URL(fileURLWithPath: f.path).lastPathComponent
+            throw FileOps.Failure(message: String(localized: "“\(name)” could not be copied: \(String(cString: strerror(f.code)))"))
+        }
         if rc != 0 && !cancelled {
-            throw FileOps.Failure(message: String(localized: "“\(src.lastPathComponent)” could not be copied: \(String(cString: strerror(errno)))"))
+            throw FileOps.Failure(message: String(localized: "“\(src.lastPathComponent)” could not be copied: \(String(cString: strerror(code)))"))
         }
         if !cancelled, verify != "off", !Self.same(src, dst, full: verify == "full") {
             throw FileOps.Failure(message: String(localized: "The copy of “\(src.lastPathComponent)” does not match the original."))
@@ -364,17 +383,29 @@ final class Transfer: @unchecked Sendable {
     /// Check copies: every file's size (and date: fast) or content (full) against the original.
     private static func same(_ a: URL, _ b: URL, full: Bool) -> Bool {
         let fm = FileManager.default
+        // a link is compared as a link, by where it points: reading through it fails for a link to nothing
+        func sameLink(_ x: URL, _ y: URL) -> Bool? {
+            guard let tx = try? fm.destinationOfSymbolicLink(atPath: x.path) else { return nil }
+            return (try? fm.destinationOfSymbolicLink(atPath: y.path)) == tx
+        }
+        if let link = sameLink(a, b) { return link }
         var pairs: [(URL, URL)] = [(a, b)]
         if (try? a.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            guard let walker = fm.enumerator(at: a, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return false }
+            // the walk's own relative paths: the URLs it gives start /private/var where `a` may say /var, and a link to
+            // nothing can't be standardized back, so its counterpart in `b` was looked for in the wrong place
+            guard let walker = fm.enumerator(atPath: a.path) else { return false }
             pairs = []
-            let base = a.standardizedFileURL.path
-            for case let u as URL in walker where (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
-                let rel = String(u.standardizedFileURL.path.dropFirst(base.count))
-                pairs.append((u, URL(fileURLWithPath: b.path + rel)))
+            for case let rel as String in walker {
+                let x = a.appendingPathComponent(rel)
+                if (try? x.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
+                pairs.append((x, b.appendingPathComponent(rel)))
             }
         }
         for (x, y) in pairs {
+            if let link = sameLink(x, y) {
+                guard link else { return false }
+                continue
+            }
             let vx = try? x.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let vy = try? y.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             guard let vx, let vy, vx.fileSize == vy.fileSize else { return false }
@@ -405,9 +436,15 @@ final class Transfer: @unchecked Sendable {
 
 /// copyfile's status callback: progress inside a file, and the start of the next one.
 private let transferCallback: @convention(c) (Int32, Int32, copyfile_state_t?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32 = {
-    what, stage, state, _, _, ctx in
+    what, stage, state, src, _, ctx in
     guard let ctx else { return COPYFILE_CONTINUE }
     let transfer = Unmanaged<Transfer>.fromOpaque(ctx).takeUnretainedValue()
+    // an item that could not be copied stops the copy: COPYFILE_CONTINUE here meant "skip it" to copytree, which then returned success.
+    // (Not for extended attributes: a disk that keeps none, such as exFAT, must still take the file itself.)
+    if stage == COPYFILE_ERR && what != COPYFILE_COPY_XATTR {
+        transfer.failed(src.map { String(cString: $0) } ?? "", errno)
+        return COPYFILE_QUIT
+    }
     if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_START { transfer.nextFile() }
     if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS, let state {
         var copied: off_t = 0

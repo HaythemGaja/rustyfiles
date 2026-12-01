@@ -125,7 +125,7 @@ fn list_drives_except(skip: u32) -> Vec<Drive> {
         })
         .collect();
     let deadline = std::time::Instant::now() + NETWORK_WAIT;
-    letters
+    let mut drives: Vec<Drive> = letters
         .into_iter()
         .zip(asks)
         .map(|((letter, kind), rx)| {
@@ -137,7 +137,56 @@ fn list_drives_except(skip: u32) -> Vec<Drive> {
                 Drive { root: PathBuf::from(format!("{letter}:\\")), letter, label: String::new(), kind, total: 0, free: 0, fs: String::new() }
             })
         })
-        .collect()
+        .collect();
+    // A mapped drive is named by its share, as Explorer names it ("media (\\nas) (Z:)"), not by the label of the disk behind it:
+    // five drives of one NAS were all "New Volume", told apart only by their letters, which a narrow sidebar cut off (issue 468)
+    if drives.iter().any(|d| d.kind == DriveKind::Network) {
+        let mapped = mapped_drives();
+        for d in drives.iter_mut().filter(|d| d.kind == DriveKind::Network) {
+            // (the name the user gave it in Explorer or here comes first: issue 729)
+            if let Some(name) = mapped.iter().find(|(l, _)| *l == d.letter).and_then(|(_, share)| mapped_label(share).or_else(|| share_label(share))) {
+                d.label = name;
+            }
+        }
+    }
+    drives
+}
+
+/// Explorer's name for a mapped share: `\\nas\media` → `media (\\nas)`; `None` for what is not `\\server\share`.
+pub fn share_label(share: &str) -> Option<String> {
+    let rest = share.strip_prefix(r"\\")?;
+    let (server, path) = rest.split_once('\\')?;
+    let name = path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty())?;
+    (!server.is_empty()).then(|| format!(r"{name} (\\{server})"))
+}
+
+/// Where Explorer keeps the name a user gave a mapped share: `MountPoints2\##nas#media`, value `_LabelFromReg`. The share's own
+/// volume label belongs to the server and cannot be changed from here (SetVolumeLabel answers "not supported", issue 729); this
+/// name is the one Explorer's Rename of a network drive writes, per user.
+fn mount_point_key(share: &str) -> String {
+    format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\{}", share.replace('\\', "#"))
+}
+
+/// The name the user gave a mapped share (`\\nas\media`), when there is one.
+pub fn mapped_label(share: &str) -> Option<String> {
+    windows_registry::CURRENT_USER.open(mount_point_key(share)).ok()?.get_string("_LabelFromReg").ok().filter(|l| !l.trim().is_empty())
+}
+
+/// Names a mapped share as Explorer's Rename does; an empty name, or its default one, gives it back the default (`media (\\nas)`).
+pub fn set_mapped_label(share: &str, label: &str) -> std::io::Result<()> {
+    let key = windows_registry::CURRENT_USER.create(mount_point_key(share)).map_err(std::io::Error::other)?;
+    let label = label.trim();
+    if label.is_empty() || share_label(share).as_deref() == Some(label) {
+        let _ = key.remove_value("_LabelFromReg");
+    } else {
+        key.set_string("_LabelFromReg", label).map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// The share a mapped drive letter is connected to (`Z` → `\\nas\media`).
+pub fn share_of(letter: char) -> Option<String> {
+    mapped_drives().into_iter().find(|(l, _)| l.eq_ignore_ascii_case(&letter)).map(|(_, s)| s)
 }
 
 /// How long the list waits for a network drive's name and size (`list_drives_except`).
@@ -153,6 +202,38 @@ fn kind_of(letter: char) -> DriveKind {
         6 => DriveKind::RamDisk,
         _ => DriveKind::Unknown,
     }
+}
+
+/// The letters connected to a share now, each with the share's path (`Z`, `\\nas\media`; a WSL distribution on a letter too). The
+/// system keeps these itself, nothing is read from the shares; still for a worker thread, as a provider of another program may answer.
+pub fn mapped_drives() -> Vec<(char, String)> {
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    let letters = letters_of_mask(unsafe { GetLogicalDrives() });
+    letters
+        .into_iter()
+        .filter(|&l| kind_of(l) == DriveKind::Network)
+        .filter_map(|l| {
+            let local = wide(&format!("{l}:"));
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let r = unsafe { WNetGetConnectionW(PCWSTR(local.as_ptr()), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+            (r.0 == 0).then(|| (l, from_wide(&buf)))
+        })
+        .collect()
+}
+
+/// Whether `p` is on the network: a `\\server\share` path or a mapped network drive. One system call; nothing is read from the share.
+pub fn is_network_path(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy();
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    if s.starts_with(r"\\") {
+        return true;
+    }
+    let mut c = s.chars();
+    matches!((c.next(), c.next()), (Some(l), Some(':')) if l.is_ascii_alphabetic() && kind_of(l) == DriveKind::Network)
 }
 
 /// A drive with its name, file system and sizes (none for an empty DVD tray or a volume that cannot be read).
@@ -308,6 +389,32 @@ pub fn seek_penalty(path: &std::path::Path) -> Option<bool> {
         let _ = CloseHandle(h);
         ok.map_err(|e| log::debug!("seek_penalty ioctl: {e}")).ok()?;
         Some(d.IncursSeekPenalty)
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::is_network_path;
+
+    #[test]
+    fn a_mapped_share_is_named_as_explorer_names_it() {
+        assert_eq!(super::share_label(r"\\nas\media").as_deref(), Some(r"media (\\nas)"));
+        assert_eq!(super::share_label(r"\\RADNIK\d\").as_deref(), Some(r"d (\\RADNIK)"));
+        assert_eq!(super::share_label(r"\\srv\data\projects").as_deref(), Some(r"projects (\\srv)"));
+        assert_eq!(super::share_label(r"C:\x"), None);
+        assert_eq!(super::share_label(r"\\srv"), None);
+        assert_eq!(super::mount_point_key(r"\\nas\media"), r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##nas#media");
+    }
+    use std::path::Path;
+
+    #[test]
+    fn shares_are_on_the_network_and_the_system_drive_is_not() {
+        assert!(is_network_path(Path::new(r"\\server\share\folder")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\server\share")));
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        assert!(!is_network_path(Path::new(&format!(r"{sys}\Windows"))));
+        assert!(!is_network_path(Path::new(&format!(r"\\?\{sys}\Windows"))));
+        assert!(!is_network_path(Path::new("relative")));
     }
 }
 

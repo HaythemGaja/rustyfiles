@@ -43,7 +43,7 @@ mod com {
 
     use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER, ERROR_CANCELLED, HWND, S_FALSE, S_OK};
     use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IClassFactory, IClassFactory_Impl};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescriptionList, IPropertyStore};
@@ -61,13 +61,19 @@ mod com {
 
     type DllGetClassObjectFn = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
-    /// Windows' own dialog class, from comdlg32.dll directly (our HKCU registration would
-    /// otherwise point CoCreateInstance back at us).
-    fn real_dialog(clsid: &GUID) -> Result<IFileDialog> {
+    /// comdlg32.dll's own `DllGetClassObject` (our HKCU registration would otherwise point CoCreateInstance back at us).
+    fn comdlg32_class_object() -> Result<DllGetClassObjectFn> {
         unsafe {
             let lib = LoadLibraryW(w!("comdlg32.dll"))?;
             let f = GetProcAddress(lib, windows::core::s!("DllGetClassObject")).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            let f: DllGetClassObjectFn = std::mem::transmute(f);
+            Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, DllGetClassObjectFn>(f))
+        }
+    }
+
+    /// Windows' own dialog class, from comdlg32.dll directly.
+    fn real_dialog(clsid: &GUID) -> Result<IFileDialog> {
+        unsafe {
+            let f = comdlg32_class_object()?;
             let mut factory: *mut c_void = std::ptr::null_mut();
             f(clsid, &IClassFactory::IID, &mut factory).ok()?;
             let factory = IClassFactory::from_raw(factory);
@@ -186,11 +192,76 @@ mod com {
         showing_owner: Option<isize>,
     }
 
-    #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow, windows::Win32::System::Ole::IObjectWithSite)]
+    // not agile: Windows' dialog answers no to IAgileObject and IMarshal, so apps in another apartment get COM's proxy as they do with it
+    #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow, windows::Win32::System::Ole::IObjectWithSite, Agile = false)]
     pub struct Dialog {
         save: bool,
         real: IFileDialog,
         st: RefCell<State>,
+    }
+
+    /// The interfaces a [`Dialog`] has a table for, with the number of entries in each.
+    const TABLES: [(GUID, usize); 7] = [
+        (IUnknown::IID, size_of::<windows_core::IInspectable_Vtbl>() / size_of::<usize>()),
+        (IFileOpenDialog::IID, size_of::<IFileOpenDialog_Vtbl>() / size_of::<usize>()),
+        (IFileSaveDialog::IID, size_of::<IFileSaveDialog_Vtbl>() / size_of::<usize>()),
+        (IFileDialog2::IID, size_of::<IFileDialog2_Vtbl>() / size_of::<usize>()),
+        (IFileDialogCustomize::IID, size_of::<IFileDialogCustomize_Vtbl>() / size_of::<usize>()),
+        (IOleWindow::IID, size_of::<windows::Win32::System::Ole::IOleWindow_Vtbl>() / size_of::<usize>()),
+        (windows::Win32::System::Ole::IObjectWithSite::IID, size_of::<windows::Win32::System::Ole::IObjectWithSite_Vtbl>() / size_of::<usize>()),
+    ];
+
+    /// Our copies of the tables, one per original: `[original table, QueryInterface without IInspectable, the rest of the original]`.
+    static COPIES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// QueryInterface of the copied tables: no to IInspectable, the original's answer otherwise.
+    unsafe extern "system" fn query_without_inspectable(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        unsafe {
+            if !iid.is_null() && *iid == windows::core::IInspectable::IID {
+                if !out.is_null() {
+                    *out = std::ptr::null_mut();
+                }
+                return E_NOINTERFACE;
+            }
+            let table = *(this as *const *const usize);
+            let original = *table.sub(1) as *const usize;
+            let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(*original);
+            query(this, iid, out)
+        }
+    }
+
+    /// A new dialog as COM sees it. `#[implement]` makes every object an IInspectable, Windows' dialog is not one, and .NET's
+    /// WinRT layer (CsWinRT) wraps an IInspectable as a WinRT object that then won't cast to IFileOpenDialog (issue 589,
+    /// SyncFolders: "Invalid cast from 'WinRT.IInspectable'"). So each of its tables is swapped for a copy that says no to it.
+    fn make(save: bool) -> Result<IUnknown> {
+        let unk: IUnknown = Dialog::new(save)?.into();
+        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        for (iid, len) in TABLES {
+            let mut slot = std::ptr::null_mut();
+            if unsafe { unk.query(&iid, &mut slot) }.is_err() || slot.is_null() {
+                continue;
+            }
+            // the reference the query added goes back at once: `unk` keeps the object alive
+            let field = unsafe { IUnknown::from_raw(slot) }.as_raw() as *mut usize;
+            let table = unsafe { *field };
+            if copies.iter().any(|&(_, copy)| copy == table) {
+                continue; // two interfaces of one table (IFileDialog's chain)
+            }
+            let copy = match copies.iter().find(|&&(orig, _)| orig == table) {
+                Some(&(_, copy)) => copy,
+                None => {
+                    let mut t = Vec::with_capacity(len + 1);
+                    t.push(table);
+                    t.push(query_without_inspectable as *const () as usize);
+                    t.extend((1..len).map(|i| unsafe { *(table as *const usize).add(i) }));
+                    let copy = unsafe { Box::leak(t.into_boxed_slice()).as_ptr().add(1) } as usize;
+                    copies.push((table, copy));
+                    copy
+                }
+            };
+            unsafe { *field = copy };
+        }
+        Ok(unk)
     }
 
     impl Dialog {
@@ -211,13 +282,27 @@ mod com {
             } else {
                 Mode::Open
             };
+            let (file_dir, clean_file_name) = {
+                let p = std::path::Path::new(&st.file_name);
+                if p.is_absolute() {
+                    (p.parent().map(|d| d.to_string_lossy().into_owned()), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| st.file_name.clone()))
+                } else {
+                    (None, st.file_name.clone())
+                }
+            };
+            let folder = st
+                .folder
+                .clone()
+                .or_else(|| st.default_folder.clone())
+                .or(file_dir)
+                .or_else(|| unsafe { self.real.GetFolder() }.ok().and_then(|item| item_path(&item)));
             Request {
                 mode,
                 multi: st.options.0 & FOS_ALLOWMULTISELECT.0 != 0,
                 title: st.title.clone(),
                 ok_label: st.ok_label.clone(),
-                folder: st.folder.clone().or_else(|| st.default_folder.clone()),
-                file_name: st.file_name.clone(),
+                folder,
+                file_name: clean_file_name,
                 filters: st.filters.clone(),
                 filter_index: st.type_index.max(1),
                 default_ext: st.default_ext.trim_start_matches('.').to_string(),
@@ -813,6 +898,79 @@ mod com {
         use super::*;
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
+        /// Issue 589: as Windows' dialog does, ours says no to IInspectable, IAgileObject and IMarshal from each of its
+        /// interfaces, and still works.
+        #[test]
+        fn a_dialog_is_no_winrt_or_agile_object_as_windows_own_is_not() {
+            const NO: [GUID; 3] = [
+                windows::core::IInspectable::IID,
+                GUID::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90), // IAgileObject
+                GUID::from_u128(0x00000003_0000_0000_c000_000000000046), // IMarshal
+            ];
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                for save in [false, true] {
+                    let unk = make(save).unwrap();
+                    let froms: [IUnknown; 4] = [
+                        unk.clone(),
+                        unk.cast::<IFileDialog>().unwrap().cast().unwrap(),
+                        unk.cast::<IFileDialogCustomize>().unwrap().into(),
+                        unk.cast::<IOleWindow>().unwrap().into(),
+                    ];
+                    for from in &froms {
+                        for iid in NO {
+                            let mut p = std::ptr::null_mut();
+                            assert_eq!(from.query(&iid, &mut p), E_NOINTERFACE, "{iid:?}");
+                            assert!(p.is_null());
+                        }
+                    }
+                    let custom: IFileDialogCustomize = unk.cast().unwrap();
+                    assert_eq!(custom.cast::<IUnknown>().unwrap(), unk, "one identity");
+                    let dialog: IFileDialog = custom.cast().unwrap();
+                    dialog.SetTitle(w!("rf-dialog test")).unwrap();
+                    dialog.SetOptions(FOS_NOCHANGEDIR).unwrap();
+                    assert!(dialog.GetOptions().unwrap().contains(FOS_NOCHANGEDIR));
+                    assert!(dialog.cast::<IFileSaveDialog>().is_ok());
+                }
+            }
+        }
+
+        /// Issue 625: with a DLP agent's hook module in the app, the app gets Windows' class factory itself.
+        #[test]
+        fn a_process_with_a_hook_module_gets_windows_own_class() {
+            use std::os::windows::ffi::OsStrExt;
+            assert_eq!(hooked_by(), None);
+            let dir = std::env::temp_dir().join(format!("rf-dialog-hook-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = dir.join("SecurityEv.dll");
+            // (any DLL a test has no other use for, under the agent's name)
+            std::fs::copy(r"C:\Windows\System32\mscms.dll", &fake).unwrap();
+            let wide: Vec<u16> = fake.as_os_str().encode_wide().chain([0]).collect();
+            let lib = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("the copy loads");
+            assert_eq!(hooked_by().as_deref(), Some("SecurityEv.dll"));
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe { DllGetClassObject(&FileOpenDialog, &IClassFactory::IID, &mut out) };
+            assert_eq!(hr, S_OK);
+            let factory = unsafe { IClassFactory::from_raw(out) };
+            // comdlg32's own factory: its code is in comdlg32.dll, not in this module
+            let vtable = unsafe { *(out as *const *const c_void) };
+            let mut module = windows::Win32::Foundation::HMODULE::default();
+            unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleExW(
+                    windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    PCWSTR(vtable as *const u16),
+                    &mut module,
+                )
+                .unwrap();
+                assert_eq!(module, GetModuleHandleW(w!("comdlg32.dll")).unwrap(), "Windows' factory");
+            }
+            drop(factory);
+            unsafe { windows::Win32::Foundation::FreeLibrary(lib).unwrap() };
+            assert_eq!(hooked_by(), None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         thread_local! {
             /// What "rustyfiles" answers the next Show with.
             pub static CANNED: RefCell<Option<crate::proto::Response>> = const { RefCell::new(None) };
@@ -934,6 +1092,19 @@ mod com {
             // outside Show, Windows' dialog answers (it has no window: an error, not a stale owner)
             let _ = unsafe { dialog.cast::<IOleWindow>().unwrap().GetWindow() };
         }
+
+        #[test]
+        fn request_extracts_folder_from_absolute_file_name() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let d = Dialog::new(true).unwrap();
+            let full_file = std::path::PathBuf::from(r"C:\Projects\AE\project.aep");
+            d.st.borrow_mut().file_name = full_file.to_string_lossy().into_owned();
+            let req = d.request(HWND::default());
+            assert_eq!(req.folder, Some(r"C:\Projects\AE".to_string()));
+            assert_eq!(req.file_name, "project.aep");
+        }
     }
 
     /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
@@ -943,6 +1114,17 @@ mod com {
     /// * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
     ///   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
     const UNTOUCHED: [&str; 2] = ["PickerHost.exe", "SLDWORKS.exe"];
+
+    /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
+    /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
+    /// * SecurityEv_x64.dll / SecurityEv.dll: Sangfor's DLP agent (EAIO). Word crashed in it on start whenever our dialog was
+    ///   registered, and started normally without (issue 625).
+    const HOOKED_BY: [PCWSTR; 2] = [w!("SecurityEv_x64.dll"), w!("SecurityEv.dll")];
+
+    /// The first of [`HOOKED_BY`] loaded in this process.
+    fn hooked_by() -> Option<String> {
+        HOOKED_BY.iter().find(|m| unsafe { GetModuleHandleW(**m) }.is_ok()).map(|m| wstr(m))
+    }
 
     #[implement(IClassFactory)]
     struct Factory {
@@ -968,7 +1150,7 @@ mod com {
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;
                 return unsafe { real.query(iid, object).ok() };
             }
-            let unk: IUnknown = Dialog::new(self.save)?.into();
+            let unk = make(self.save)?;
             unsafe { unk.query(iid, object).ok() }
         }
         fn LockServer(&self, _lock: WBOOL) -> Result<()> {
@@ -991,6 +1173,13 @@ mod com {
             c if c == FileSaveDialog => true,
             _ => return CLASS_E_CLASSNOTAVAILABLE,
         };
+        if let Some(m) = hooked_by() {
+            crate::log(&format!("create: {m} is loaded, Windows' dialog class"));
+            return match comdlg32_class_object() {
+                Ok(f) => unsafe { f(clsid, iid, out) },
+                Err(e) => e.code(),
+            };
+        }
         let f: IClassFactory = Factory { save }.into();
         unsafe { f.query(iid, out) }
     }

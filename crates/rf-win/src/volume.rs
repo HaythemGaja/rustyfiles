@@ -103,6 +103,35 @@ pub fn set_label(root: &Path, label: &str) -> std::io::Result<()> {
     unsafe { SetVolumeLabelW(windows::core::PCWSTR(wr.as_ptr()), label) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }
 
+/// BitLocker's state of a drive as the shell gives it (`System.Volume.BitLockerProtection`): 6 is "locked". Read without
+/// administrator rights, from the same property Explorer draws its lock from. `None` when the shell has no value.
+pub fn bitlocker_state(letter: char) -> Option<u32> {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt32;
+    use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName};
+    use windows::core::w;
+    ensure_com();
+    let root = wide(&format!("{letter}:\\"));
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(PCWSTR(root.as_ptr()), None, GPS_DEFAULT).ok()?;
+        let mut key = Default::default();
+        PSGetPropertyKeyFromName(w!("System.Volume.BitLockerProtection"), &mut key).ok()?;
+        let v = store.GetValue(&key).ok()?;
+        PropVariantToUInt32(&v).ok()
+    }
+}
+
+/// Whether the drive is locked by BitLocker (its contents can't be read until it is unlocked).
+pub fn bitlocker_locked(letter: char) -> bool {
+    bitlocker_state(letter) == Some(6)
+}
+
+/// Windows' own "enter the password to unlock this drive" window (bdeunlock.exe, what Explorer opens for a locked drive); returns
+/// once it is closed, unlocked or not. Blocking: call it off the UI thread.
+pub fn bitlocker_unlock_prompt(letter: char) -> std::io::Result<()> {
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    std::process::Command::new(system.join("System32").join("bdeunlock.exe")).arg(format!("{letter}:")).status().map(|_| ())
+}
+
 /// The removable drives that hold a volume now (a USB stick, a card in a reader): letter and label, in letter order. An empty card
 /// reader is left out. Blocks briefly (one call for each drive letter in use, one more for each removable one): off the UI thread.
 /// (A USB hard disk reports itself as a fixed drive and is not in this list yet.)

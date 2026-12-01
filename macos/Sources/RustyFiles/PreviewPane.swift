@@ -61,6 +61,20 @@ final class PreviewPane: FlippedView {
     /// name and properties beside it (preview_wide.rs).
     var atBottom = false { didSet { if atBottom != oldValue { needsLayout = true; needsDisplay = true } } }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        let p = Palette.of(self)
+        nameLabel.textColor = p.text
+        empty.textColor = p.textSecondary
+        for pair in rows.subviews.chunked(2) {
+            guard pair.count == 2, let key = pair[0] as? NSTextField, let value = pair[1] as? NSTextField else { continue }
+            key.textColor = p.textSecondary
+            value.textColor = p.text
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         // the divider on the side next to the list (`border_l_1`, or `border_t_1` at the bottom)
         let p = Palette.of(self)

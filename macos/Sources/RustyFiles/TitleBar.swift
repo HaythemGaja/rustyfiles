@@ -126,6 +126,18 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
                 // off glass the active tab is filled, as on Windows (no lens)
                 p.tabActive.setFill()
                 path.fill()
+                if !p.dark {
+                    p.border.setStroke()
+                    NSBezierPath(roundedTopRect: r.insetBy(dx: 0.5, dy: 0.5), radius: Metrics.radius).stroke()
+                }
+            } else if isActive && !p.dark {
+                // over light glass, give the active tab a bright frosted veil over the lens so its
+                // dark label and accent icon stay legible against dark wallpapers and stand apart
+                // from inactive tabs
+                p.tabActive.withAlphaComponent(0.65).setFill()
+                path.fill()
+                p.border.setStroke()
+                NSBezierPath(roundedTopRect: r.insetBy(dx: 0.5, dy: 0.5), radius: Metrics.radius).stroke()
             } else if !isActive && hoveredTab == i {
                 p.hover.setFill()
                 path.fill()
@@ -138,16 +150,17 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
             let textEnd = close ? closeRect(i).minX - 8 : r.maxX - 4
             let room = NSRect(x: x, y: r.minY, width: max(textEnd - x, 0), height: r.height)
             let color = isActive ? p.text : p.textSecondary
+            let font = isActive ? Metrics.textSmMedium : Metrics.textSm
             if AppSettings.tabPath, let path = t.path {
-                Draw.text(path, in: room, font: Metrics.textXs, color: color, truncation: .byTruncatingTail)
+                Draw.text(path, in: room, font: isActive ? Metrics.textXsSemibold : Metrics.textXs, color: color, truncation: .byTruncatingTail)
             } else if let hint = t.hint {
                 // the name first (never more than 70 % of the room), the telling folder after it, lighter
-                let nameW = min(Draw.textWidth(t.title, font: Metrics.textSm), room.width * 0.7)
-                Draw.text(t.title, in: NSRect(x: room.minX, y: room.minY, width: nameW, height: room.height), font: Metrics.textSm, color: color)
+                let nameW = min(Draw.textWidth(t.title, font: font), room.width * 0.7)
+                Draw.text(t.title, in: NSRect(x: room.minX, y: room.minY, width: nameW, height: room.height), font: font, color: color)
                 let hx = room.minX + nameW + 4
                 Draw.text("@" + hint, in: NSRect(x: hx, y: room.minY, width: max(room.maxX - hx, 0), height: room.height), font: Metrics.textSm, color: p.textTertiary)
             } else {
-                Draw.text(t.title, in: room, font: Metrics.textSm, color: color)
+                Draw.text(t.title, in: room, font: font, color: color)
             }
             if close {
                 let c = closeRect(i)
@@ -308,6 +321,7 @@ final class TitleBarView: FlippedView {
         plusLens.frame = plus.frame
         plusLens.isHidden = !AppSettings.isGlass
         if !sessionLabel.isHidden {
+            sessionLabel.textColor = Palette.of(self).textSecondary
             let w = min(sessionLabel.intrinsicContentSize.width, max(bounds.width - plus.frame.maxX - 16, 0))
             sessionLabel.frame = NSRect(x: plus.frame.maxX + 8, y: plus.frame.midY - 8, width: w, height: 16)
         }
@@ -316,5 +330,11 @@ final class TitleBarView: FlippedView {
         var lens = strip.activeTabRect
         lens.size.height += Metrics.radius
         tabLens.move(to: lens, animated: !inLiveResize)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        sessionLabel.textColor = Palette.of(self).textSecondary
+        strip.needsDisplay = true
     }
 }

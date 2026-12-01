@@ -64,7 +64,10 @@ pub fn set(name: &str) {
     if now == name && !name.is_empty() {
         return;
     }
-    let theme = (!name.is_empty()).then(|| dir().map(|d| load(&d.join(name), name))).flatten().map(Arc::new);
+    // a theme is a folder IN the themes folder: one name, no way out of it or onto another drive or server (a private security report:
+    // an imported settings file named "\\host\share" and the theme was read from there)
+    let one_name = !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != "..";
+    let theme = one_name.then(|| dir().map(|d| load(&d.join(name), name))).flatten().map(Arc::new);
     if let Ok(mut c) = CURRENT.write() {
         *c = theme;
     }

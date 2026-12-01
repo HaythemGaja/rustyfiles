@@ -338,21 +338,35 @@ pub struct Converter {
     gpu_samples: u64,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     deinterlace: bool,
+    /// The last thumbnail's textures, kept for the next one of the same size (see `thumbnail`).
+    thumb: Option<ThumbTextures>,
+}
+
+/// What a thumbnail of one size is made in: the converted picture with its mipmaps, and the staging copy of the last level.
+struct ThumbTextures {
+    size: (u32, u32, u32),
+    target: Target,
+    srv: Option<ID3D11ShaderResourceView>,
+    staging: ID3D11Texture2D,
 }
 
 impl Converter {
     /// A converter on the device the pictures are decoded on.
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
-        let vs_code = compile(s!("vs"), s!("vs_5_0"))?;
-        let ps_code = compile(s!("ps"), s!("ps_5_0"))?;
-        let ps_planar_code = compile(s!("ps_planar"), s!("ps_5_0"))?;
+        // compiled once per process (about 35 ms): every video's device makes its converter from the same code
+        static CODE: std::sync::OnceLock<std::result::Result<[Vec<u8>; 3], String>> = std::sync::OnceLock::new();
+        let code = CODE.get_or_init(|| {
+            let all = || -> Result<[Vec<u8>; 3]> { Ok([compile(s!("vs"), s!("vs_5_0"))?, compile(s!("ps"), s!("ps_5_0"))?, compile(s!("ps_planar"), s!("ps_5_0"))?]) };
+            all().map_err(|e| e.to_string())
+        });
+        let [vs_code, ps_code, ps_planar_code] = code.as_ref().map_err(|e| Error::Gpu(e.clone()))?;
         unsafe {
             let mut ps_planar = None;
-            gpu("CreatePixelShader (planar)", device.CreatePixelShader(&ps_planar_code, None, Some(&mut ps_planar)))?;
+            gpu("CreatePixelShader (planar)", device.CreatePixelShader(ps_planar_code, None, Some(&mut ps_planar)))?;
             let mut vs = None;
-            gpu("CreateVertexShader", device.CreateVertexShader(&vs_code, None, Some(&mut vs)))?;
+            gpu("CreateVertexShader", device.CreateVertexShader(vs_code, None, Some(&mut vs)))?;
             let mut ps = None;
-            gpu("CreatePixelShader", device.CreatePixelShader(&ps_code, None, Some(&mut ps)))?;
+            gpu("CreatePixelShader", device.CreatePixelShader(ps_code, None, Some(&mut ps)))?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -393,6 +407,7 @@ impl Converter {
                 gpu_samples: 0,
                 staging: None,
                 deinterlace: false,
+                thumb: None,
             })
         }
     }
@@ -625,6 +640,90 @@ impl Converter {
     pub fn gpu_time(&mut self) -> (f64, u64) {
         self.collect_timers();
         if self.gpu_samples == 0 { (0.0, 0) } else { (self.gpu_ns / self.gpu_samples as f64 / 1e6, self.gpu_samples) }
+    }
+
+    /// The picture as a thumbnail, its long side at most `max_side` (never enlarged): BGRA8, top-down rows, `(width, height,
+    /// bytes)`. Waits for the GPU.
+    ///
+    /// Only the thumbnail crosses to the CPU (a 256 px one is 256 KB; reading back a 4K frame was 12-24 MB and most of the
+    /// time). The frame is converted at the thumbnail's size times a power of two, no more than twice smaller than the frame
+    /// (so the bilinear sampler does not skip pixels), and the GPU's mipmaps average it down from there by halves.
+    pub fn thumbnail(&mut self, src: &Source, params: &Params, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
+        let (w, h) = rotated_size(src.width, src.height, params.rotation);
+        let (tw, th) = fit(w, h, max_side.max(1), max_side.max(1));
+        let (tw, th) = (tw.max(1), th.max(1));
+        let mut levels = 0u32;
+        // the smallest power of two that brings the converted size to at least half the frame's
+        while levels < 6 && (tw << levels) * 2 < w {
+            levels += 1;
+        }
+        let (bw, bh) = (tw << levels, th << levels);
+        unsafe {
+            if self.thumb.as_ref().is_none_or(|t| t.size != (tw, th, levels)) {
+                self.thumb = Some(self.thumb_textures(tw, th, levels)?);
+            }
+            let t = self.thumb.as_ref().unwrap();
+            let (target, srv, staging) = (Target { texture: t.target.texture.clone(), rtv: t.target.rtv.clone(), width: bw, height: bh }, t.srv.clone(), t.staging.clone());
+            self.convert(src, params, &target)?;
+            if let Some(srv) = &srv {
+                self.context.GenerateMips(srv);
+            }
+            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &target.texture, levels, None);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu("Map", self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)))?;
+            let mut out = Vec::with_capacity((tw * th * 4) as usize);
+            for row in 0..th as usize {
+                out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(row * m.RowPitch as usize), tw as usize * 4));
+            }
+            self.context.Unmap(&staging, 0);
+            Ok((tw, th, out))
+        }
+    }
+
+    fn thumb_textures(&self, tw: u32, th: u32, levels: u32) -> Result<ThumbTextures> {
+        let (bw, bh) = (tw << levels, th << levels);
+        unsafe {
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: bw,
+                Height: bh,
+                MipLevels: levels + 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                MiscFlags: if levels > 0 { D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 } else { 0 },
+                ..Default::default()
+            };
+            let mut t = None;
+            gpu("CreateTexture2D (thumbnail)", self.device.CreateTexture2D(&d, None, Some(&mut t)))?;
+            let texture = t.ok_or(Error::Gpu("no texture".into()))?;
+            let mut rtv = None;
+            gpu("CreateRenderTargetView", self.device.CreateRenderTargetView(&texture, None, Some(&mut rtv)))?;
+            let mut srv = None;
+            if levels > 0 {
+                gpu("CreateShaderResourceView (thumbnail)", self.device.CreateShaderResourceView(&texture, None, Some(&mut srv)))?;
+            }
+            let sd = D3D11_TEXTURE2D_DESC {
+                Width: tw,
+                Height: th,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut st = None;
+            gpu("CreateTexture2D (thumbnail staging)", self.device.CreateTexture2D(&sd, None, Some(&mut st)))?;
+            Ok(ThumbTextures {
+                size: (tw, th, levels),
+                target: Target { texture, rtv: rtv.ok_or(Error::Gpu("no view".into()))?, width: bw, height: bh },
+                srv,
+                staging: st.ok_or(Error::Gpu("no texture".into()))?,
+            })
+        }
     }
 
     /// Copies a target to the CPU as RGBA bytes, row after row (for tests). Waits for the GPU.

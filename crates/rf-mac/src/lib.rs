@@ -235,6 +235,29 @@ pub fn set_english(on: bool) {
     organize::set_english(on);
 }
 
+/// The interface language's own words for times and sizes, as the Windows app hands them over
+/// with its language: the relative times' templates ("Przed chwilą", "{n} min temu", "{n} godz.
+/// temu", "{n} dni temu") and the language's code ("pl", "ru") for its size names ("1,50 MB",
+/// "1,50 МБ"). Once, at start; a second call changes nothing.
+#[uniffi::export]
+pub fn set_format_words(language: String, now: String, minute: String, hour: String, day: String) {
+    use rf_core::format::Relative;
+    static WORDS: std::sync::OnceLock<[String; 4]> = std::sync::OnceLock::new();
+    if WORDS.set([now, minute, hour, day]).is_err() {
+        return;
+    }
+    rf_core::format::set_relative_words(|kind| {
+        let w = WORDS.get().expect("set above");
+        match kind {
+            Relative::Now => &w[0],
+            Relative::Minute => &w[1],
+            Relative::Hour => &w[2],
+            Relative::Day => &w[3],
+        }
+    });
+    rf_core::format::set_units(rf_core::format::units_for(&language));
+}
+
 /// Sizes in powers of 1000 ("1.02 MB" for 1,020,000 bytes) instead of 1024 (Settings › Files and
 /// folders › Size format).
 #[uniffi::export]

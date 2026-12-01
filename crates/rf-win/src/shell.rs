@@ -19,7 +19,33 @@ pub fn ensure_com() {
     }
 }
 
+thread_local! {
+    static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the interface's (the GPUI thread of the app, DirectLook, the dock), first thing when the app runs.
+pub fn mark_ui_thread() {
+    UI_THREAD.with(|c| c.set(true));
+}
+
+/// Runs `f` on a thread of its own when called on the interface's thread, and waits for it; elsewhere runs it here.
+///
+/// WHY (a crash log on issue 674, 1.0.5: "RefCell already borrowed", the stack through `ShellExecuteExW`, `CFSFolder`,
+/// `CallWindowProcW`): `ShellExecuteEx` can pump the calling thread's messages while it works. On the interface's thread that
+/// delivered our own windows' messages while the app was busy handling the click that asked for the launch, and the second borrow
+/// of the app panicked. A thread of its own has no windows to pump for; the interface's thread only waits, without pumping.
+fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if !UI_THREAD.with(|c| c.get()) {
+        return f();
+    }
+    std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+    off_ui(|| exec_here(path, verb, args))
+}
+
+fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
     ensure_com();
     let file = wide(path);
     let verb_w = verb.map(wide);
@@ -42,6 +68,10 @@ fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<(
 /// Starts a program (an `.exe`, a script, a shortcut) with a command line of its own and a working directory: what "Open with" does
 /// for a program the user named. No error box of the shell's: the caller says what went wrong.
 pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+    off_ui(|| run_program_here(program, args, dir))
+}
+
+fn run_program_here(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
     ensure_com();
     let (file, args_w, dir_w) = (wide(program), wide(args), dir.map(wide));
     let mut info = SHELLEXECUTEINFOW {
@@ -62,8 +92,18 @@ pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Re
 /// only when that program says so (issue 341). Nothing happens when the user switched the recent items off.
 pub fn note_recent(path: &Path) {
     use windows::Win32::UI::Shell::{SHARD_PATHW, SHAddToRecentDocs};
+    // An address (`ftp://user:password@host/...`) is never written to Windows' recent items: it can carry a password, and Windows
+    // keeps the list in plain text (a private security report: a closed FTP tab's folder went there).
+    if !records_recent(path) {
+        return;
+    }
     let file = wide(path);
     unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(file.as_ptr().cast())) };
+}
+
+/// Whether `path` may go to Windows' recent items: a path on a disk or a share, not an address (anything with `://`).
+pub fn records_recent(path: &Path) -> bool {
+    !path.to_string_lossy().contains("://")
 }
 
 /// Opens a file with its default handler (same as double-click in Explorer).
@@ -124,6 +164,10 @@ fn terminal_dir_args(program: &str, dir: &str) -> Vec<String> {
 
 /// Opens a terminal in `dir`: the one chosen in Settings, else Windows Terminal if present, else PowerShell.
 pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+    off_ui(|| open_terminal_here(dir))
+}
+
+fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
     let chosen = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !chosen.is_empty() {
         let name = Path::new(&chosen).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -183,6 +227,10 @@ fn ps_single_quoted(s: &str) -> String {
 /// Opens an elevated terminal in `dir` (Windows asks for permission: UAC). Windows Terminal if
 /// present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
+    off_ui(|| open_terminal_admin_here(dir))
+}
+
+fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     let run = |file: &str, args: &str| -> windows::core::Result<()> {
         ensure_com();
         let (file, args, verb, cwd) = (wide(file), wide(args), wide("runas"), wide(dir));
@@ -290,6 +338,15 @@ pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) ->
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    /// a private security report: an FTP address (which can hold a password) never goes to Windows' recent items.
+    #[test]
+    fn addresses_are_not_recorded_as_recent() {
+        assert!(super::records_recent(Path::new(r"C:\Users\me\Documents")));
+        assert!(super::records_recent(Path::new(r"\\nas\share\folder")));
+        assert!(!super::records_recent(Path::new("ftp://user:secret@example.com/pub")));
+        assert!(!super::records_recent(Path::new("ftp://example.com/pub")));
+    }
 
     #[test]
     fn elevated_terminal_arguments() {

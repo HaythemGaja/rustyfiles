@@ -33,12 +33,16 @@ use windows::core::{GUID, PCWSTR};
 
 const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
-/// One command an app declared: its class and the kinds of items it is for.
+/// One command an app declared: its class, the kinds of items it is for, and the package it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
     pub clsid: GUID,
     /// The manifest's `ItemType` values: `*` (every file), `.txt`, `Directory`, `Directory\Background`, `Drive`, ...
     pub types: Vec<String>,
+    /// Package full name (`Name_1.2.3.4_x64__publisher`) when read from an installed package.
+    pub package_full: String,
+    /// Package install directory (`PackageRootFolder`) when read from an installed package.
+    pub package_root: PathBuf,
 }
 
 // ------------------------------------------------------------------ pure: the manifest, the package names, the item kinds
@@ -96,7 +100,7 @@ pub fn parse_manifest(xml: &str) -> Vec<Declared> {
                 match out.iter_mut().find(|d| d.clsid == clsid) {
                     Some(d) if !d.types.contains(&t) => d.types.push(t),
                     Some(_) => {}
-                    None => out.push(Declared { clsid, types: vec![t] }),
+                    None => out.push(Declared { clsid, types: vec![t], package_full: String::new(), package_root: PathBuf::new() }),
                 }
             }
             _ => {}
@@ -181,8 +185,10 @@ fn read_packages() -> Vec<Declared> {
         if !xml.contains("windows.fileExplorerContextMenus") {
             continue;
         }
-        for d in parse_manifest(&xml) {
+        for mut d in parse_manifest(&xml) {
             if !out.iter().any(|o| o.clsid == d.clsid) {
+                d.package_full = full.clone();
+                d.package_root = PathBuf::from(&root);
                 out.push(d);
             }
         }
@@ -192,14 +198,27 @@ fn read_packages() -> Vec<Declared> {
 
 // ------------------------------------------------------------------ the commands (shell STA)
 
+/// Where a packaged command's icon lives, as returned by `IExplorerCommand::GetIcon`.
+///
+/// Packaged commands return icon specs in several forms (issue 397):
+/// - `C:\...\Notepad/Notepad.exe,-2` (forward slashes + negative resource id)
+/// - `C:\...\Photos.ShellExtension.dll,-112` (DLL + negative resource id)
+/// - `C:\...\Assets\icon.png` or `icon.svg` (direct image or vector asset, sometimes MRT scale-qualified)
+/// - `@{PackageFullName?ms-resource://...}` or `ms-resource://...` (PRI indirect asset reference)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconSpec {
+    pub path: PathBuf,
+    pub index: Option<i32>,
+}
+
 /// One command as the menu shows it.
 #[derive(Clone, Debug)]
 pub struct Shown {
     /// The number [`invoke`] takes.
     pub id: usize,
     pub title: String,
-    /// The icon's place as the command gives it (`C:\...\app.exe,-101`), when it gives a file.
-    pub icon: Option<PathBuf>,
+    /// Where the command's icon lives (`path` and optional resource `index`), when `GetIcon` gave one.
+    pub icon: Option<IconSpec>,
     pub enabled: bool,
     /// The commands under it (a submenu).
     pub sub: Vec<Shown>,
@@ -237,15 +256,167 @@ fn take_string(p: windows::core::PWSTR) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
-/// The icon's file, when the command names one (`path,index` or a plain path; not a package resource).
-fn icon_file(s: &str) -> Option<PathBuf> {
-    let s = s.trim().trim_start_matches('@');
-    let path = match s.rfind(',') {
-        Some(i) if s[i + 1..].trim().parse::<i32>().is_ok() => &s[..i],
-        _ => s,
+fn load_indirect_string(spec: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::SHLoadIndirectString;
+    let from = crate::wide::wide(spec);
+    let mut buf = [0u16; 1024];
+    unsafe { SHLoadIndirectString(PCWSTR(from.as_ptr()), &mut buf, None).ok()? };
+    let out = crate::wide::from_wide(&buf);
+    (!out.is_empty()).then_some(out)
+}
+
+/// Resolves an unscaled MRT package asset path (`Assets\icon.png`) to the best scale/targetsize
+/// sibling on disk (`Assets\icon.scale-200.png`, `Assets\icon.targetsize-48_altform-unplated.png`).
+fn resolve_mrt_asset(path: &Path, want_px: u32) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let ext = path.extension()?.to_str()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut files = Vec::new();
+    let mut variants = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if let Some(v) = crate::dock::iconpick::parse_asset(name, stem, ext, 44) {
+            files.push(p);
+            variants.push(v);
+        }
+    }
+    let best = crate::dock::iconpick::choose_asset(&variants, want_px)?;
+    files.into_iter().nth(best)
+}
+
+/// Parses a packaged command's `GetIcon` string into a normalized file path and optional resource index.
+///
+/// Normalizes forward slashes to backslashes (Windows Notepad and Paint return paths such as
+/// `...\Notepad/Notepad.exe,-2` which `SHCreateItemFromParsingName` rejects), preserves `,index`,
+/// resolves `ms-resource:` PRI strings via `SHLoadIndirectString`, and falls back to MRT
+/// scale-qualified sibling files when an unscaled asset path does not exist verbatim.
+fn parse_icon_spec(raw: &str, package_full: &str, package_root: Option<&Path>) -> Option<IconSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if trimmed.starts_with("@{") {
+        load_indirect_string(trimmed)?
+    } else if trimmed.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("ms-resource:")) {
+        if package_full.is_empty() {
+            return None;
+        }
+        load_indirect_string(&format!("@{{{package_full}?{trimmed}}}"))?
+    } else {
+        trimmed.to_string()
     };
-    let p = PathBuf::from(crate::localized::expand_env(path.trim().trim_matches('"')));
-    (p.is_absolute() && p.exists()).then_some(p)
+    let s = resolved.trim().trim_start_matches('@').trim();
+    let (path_str, index) = match s.rfind(',') {
+        Some(i) => match s[i + 1..].trim().parse::<i32>() {
+            Ok(idx) => (&s[..i], Some(idx)),
+            Err(_) => (s, None),
+        },
+        None => (s, None),
+    };
+    let expanded = crate::localized::expand_env(path_str.trim().trim_matches('"'));
+    let normalized = expanded.trim().trim_matches('"').replace('/', "\\");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut p = PathBuf::from(&normalized);
+    if !p.is_absolute() {
+        let root = package_root.filter(|r| !r.as_os_str().is_empty())?;
+        p = root.join(normalized.trim_start_matches('\\'));
+    }
+    if !p.exists() {
+        if index.is_none() {
+            p = resolve_mrt_asset(&p, 32)?;
+        } else {
+            return None;
+        }
+    }
+    Some(IconSpec { path: p, index })
+}
+
+fn decode_raster(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
+    let img = image::open(path).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut data = img.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(crate::dock::icons::fit_square(&crate::thumbs::Bgra { width, height, data }, size))
+}
+
+fn decode_svg(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
+    use resvg::{tiny_skia, usvg};
+    let bytes = std::fs::read(path).ok()?;
+    let mut opt = usvg::Options::default();
+    if bytes.windows(5).any(|w| w == b"<text") {
+        static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+        opt.fontdb = FONTS
+            .get_or_init(|| {
+                let mut db = usvg::fontdb::Database::new();
+                db.load_system_fonts();
+                std::sync::Arc::new(db)
+            })
+            .clone();
+    }
+    let tree = usvg::Tree::from_data(&bytes, &opt).ok()?;
+    let tsize = tree.size();
+    let (w, h) = (tsize.width().max(1.0), tsize.height().max(1.0));
+    let scale = (size as f32 / w.max(h)).max(0.01);
+    let (pw, ph) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+    let mut pix = tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pix.as_mut());
+    // tiny-skia outputs premultiplied RGBA; convert to straight BGRA
+    let mut data = pix.take();
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        px.swap(0, 2);
+    }
+    Some(crate::dock::icons::fit_square(&crate::thumbs::Bgra { width: pw, height: ph, data }, size))
+}
+
+/// Loads a packaged command's icon as a `size` x `size` straight-alpha BGRA image (issue 397).
+///
+/// Extracts embedded resources (`exe`/`dll`/`ico`, including negative resource IDs) with
+/// `PrivateExtractIconsW`, renders `.svg` directly via `resvg`, and decodes raster image assets
+/// directly with `image`. Asking the shell for `Kind::Icon` on `.dll`/`.svg`/`.png` instead
+/// returned the user's file-type association icon (such as Notepad++ for `.svg`) and ignored
+/// `,index` on binaries.
+pub fn load_icon(spec: &IconSpec, size: u32) -> Option<crate::thumbs::Bgra> {
+    let size = size.clamp(16, 256);
+    let ext = spec.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if let Some(index) = spec.index {
+        if let Some(bgra) = crate::dock::icons::extract_resource(&spec.path, index, size) {
+            return Some(crate::dock::icons::fit_square(&bgra, size));
+        }
+        if matches!(ext.as_str(), "exe" | "ico") {
+            if let Some(bgra) = crate::dock::icons::extract_resource(&spec.path, 0, size) {
+                return Some(crate::dock::icons::fit_square(&bgra, size));
+            }
+        }
+        return None;
+    }
+    match ext.as_str() {
+        "svg" => decode_svg(&spec.path, size),
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff" => decode_raster(&spec.path, size),
+        "ico" => crate::dock::icons::extract_resource(&spec.path, 0, size)
+            .map(|b| crate::dock::icons::fit_square(&b, size))
+            .or_else(|| decode_raster(&spec.path, size)),
+        "dll" | "mun" => crate::dock::icons::extract_resource(&spec.path, 0, size)
+            .map(|b| crate::dock::icons::fit_square(&b, size)),
+        "exe" => crate::dock::icons::extract_resource(&spec.path, 0, size)
+            .map(|b| crate::dock::icons::fit_square(&b, size))
+            .or_else(|| crate::thumbs::get_image(&spec.path, size, crate::thumbs::Kind::Icon).ok()),
+        _ => crate::thumbs::get_image(&spec.path, size, crate::thumbs::Kind::Icon).ok(),
+    }
 }
 
 const ECS_HIDDEN: u32 = 0x2;
@@ -256,7 +427,14 @@ const ECF_ISSEPARATOR: u32 = 0x8;
 
 /// What `cmd` shows for `array` (None: it hides itself, is a separator, or has no title), with its commands below, numbered into
 /// `keep`.
-fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplorerCommand>, depth: u8) -> Option<Shown> {
+fn shown(
+    cmd: &IExplorerCommand,
+    array: &IShellItemArray,
+    package_full: &str,
+    package_root: &Path,
+    keep: &mut Vec<IExplorerCommand>,
+    depth: u8,
+) -> Option<Shown> {
     let state = unsafe { cmd.GetState(array, true) }.unwrap_or(0);
     if state & ECS_HIDDEN != 0 {
         return None;
@@ -266,7 +444,8 @@ fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplor
         return None;
     }
     let title = take_string(unsafe { cmd.GetTitle(array) }.ok()?)?;
-    let icon = unsafe { cmd.GetIcon(array) }.ok().and_then(take_string).and_then(|s| icon_file(&s));
+    let root = (!package_root.as_os_str().is_empty()).then_some(package_root);
+    let icon = unsafe { cmd.GetIcon(array) }.ok().and_then(take_string).and_then(|s| parse_icon_spec(&s, package_full, root));
     let mut sub = Vec::new();
     if flags & ECF_HASSUBCOMMANDS != 0 && depth < 2 && let Ok(e) = unsafe { cmd.EnumSubCommands() } {
         loop {
@@ -275,7 +454,7 @@ fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplor
             if unsafe { e.Next(&mut got, Some(&mut n)) }.is_err() || n == 0 {
                 break;
             }
-            if let Some(c) = got[0].take() && let Some(s) = shown(&c, array, keep, depth + 1) {
+            if let Some(c) = got[0].take() && let Some(s) = shown(&c, array, package_full, package_root, keep, depth + 1) {
                 sub.push(s);
             }
         }
@@ -319,19 +498,18 @@ fn parse_clsid(name: &str) -> Option<GUID> {
 /// The packaged apps' commands for `items` (the folder itself with `background`), as the menu shows them. On the shell STA.
 pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
     let blocked = blocked();
-    let wanted: Vec<GUID> = declared()
+    let wanted: Vec<Declared> = declared()
         .into_iter()
         .filter(|d| applies(&d.types, items, background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
-        .map(|d| d.clsid)
         .collect();
     let mut keep = Vec::new();
     let mut out = Vec::new();
     if !wanted.is_empty() && let Ok(array) = item_array(items) {
-        for clsid in wanted {
-            let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
+        for d in wanted {
+            let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&d.clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
             match made {
-                Ok(cmd) => out.extend(shown(&cmd, &array, &mut keep, 0)),
-                Err(e) => log::debug!("packaged menu command {clsid:?}: {e}"),
+                Ok(cmd) => out.extend(shown(&cmd, &array, &d.package_full, &d.package_root, &mut keep, 0)),
+                Err(e) => log::debug!("packaged menu command {:?}: {e}", d.clsid),
             }
         }
     }
@@ -429,11 +607,66 @@ mod tests {
     }
 
     #[test]
-    fn an_icon_is_a_file_when_it_names_one() {
+    fn an_icon_spec_normalizes_slashes_and_keeps_resource_index() {
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(icon_file(&format!("{},-101", exe.display())), Some(exe.clone()));
-        assert_eq!(icon_file(&format!("\"{}\"", exe.display())), Some(exe));
-        assert_eq!(icon_file("ms-resource://x/y"), None);
+        let with_forward_slashes = exe.display().to_string().replace('\\', "/");
+        assert_eq!(
+            parse_icon_spec(&format!("{with_forward_slashes},-2"), "", None),
+            Some(IconSpec { path: exe.clone(), index: Some(-2) })
+        );
+        assert_eq!(
+            parse_icon_spec(&format!("\"{}\"", exe.display()), "", None),
+            Some(IconSpec { path: exe.clone(), index: None })
+        );
+        assert_eq!(
+            parse_icon_spec(&format!("@{},0", exe.display()), "", None),
+            Some(IconSpec { path: exe, index: Some(0) })
+        );
+        assert_eq!(parse_icon_spec("ms-resource://x/y", "", None), None);
+        // Byte 12 lands inside the second 'Ö' (bytes 11..13): must not panic on UTF-8 boundary
+        let non_ascii = r"C:\Users\ÖÖzz\app.exe";
+        assert!(!non_ascii.is_char_boundary(12));
+        assert_eq!(parse_icon_spec(non_ascii, "", None), None);
+    }
+
+    #[test]
+    fn relative_and_mrt_scaled_package_icon_assets_resolve_and_decode_directly() {
+        let dir = std::env::temp_dir().join(format!("rf-pkgverbs-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        // 1) Pure red 8x8 PNG with MRT scale-200 name (unscaled Assets/logo.png does not exist)
+        let scaled_png = assets.join("logo.scale-200.png");
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([220, 30, 40, 255]));
+        img.save(&scaled_png).unwrap();
+        let spec = parse_icon_spec("Assets/logo.png", "", Some(&dir)).expect("relative MRT asset resolves");
+        assert_eq!(spec, IconSpec { path: scaled_png, index: None });
+        let bgra = load_icon(&spec, 32).expect("PNG asset decodes directly");
+        assert_eq!((bgra.width, bgra.height), (32, 32));
+        // BGRA center pixel should match the red PNG (B=40, G=30, R=220, A=255), not a file-type icon
+        let center = ((16 * 32 + 16) * 4) as usize;
+        assert_eq!(&bgra.data[center..center + 4], &[40, 30, 220, 255]);
+
+        // 2) Pure green SVG rendered directly via resvg (never the user's .svg editor icon)
+        let svg_path = assets.join("clip.svg");
+        std::fs::write(&svg_path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#10c020"/></svg>"##).unwrap();
+        let svg_spec = parse_icon_spec(&svg_path.display().to_string().replace('\\', "/"), "", None).expect("SVG path parses");
+        let svg_bgra = load_icon(&svg_spec, 32).expect("SVG renders directly");
+        assert_eq!((svg_bgra.width, svg_bgra.height), (32, 32));
+        assert_eq!(&svg_bgra.data[center..center + 4], &[0x20, 0xc0, 0x10, 255]);
+
+        // 3) DLL resource icon extraction (shell32.dll,-3 is the standard folder icon on every Windows)
+        let shell32 = PathBuf::from(crate::localized::expand_env(r"%SystemRoot%\System32\shell32.dll"));
+        if shell32.exists() {
+            let dll_spec = parse_icon_spec(r"%SystemRoot%/System32/shell32.dll,-3", "", None).expect("DLL resource spec parses");
+            assert_eq!(dll_spec.index, Some(-3));
+            let dll_bgra = load_icon(&dll_spec, 32).expect("DLL resource icon extracts");
+            assert_eq!((dll_bgra.width, dll_bgra.height), (32, 32));
+            assert!(dll_bgra.data.chunks_exact(4).any(|p| p[3] > 0), "extracted icon is not blank");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -454,7 +687,13 @@ mod manual {
         println!("declared: {}", super::declared().len());
         for (what, items, bg) in [("folder", vec![dir.clone()], false), ("text file", vec![file.clone()], false), ("background", vec![dir.clone()], true)] {
             let shown = super::for_items(&items, bg);
-            let line: Vec<String> = shown.iter().map(|s| format!("{} (icon {}, {} below)", s.title, s.icon.is_some(), s.sub.len())).collect();
+            let line: Vec<String> = shown
+                .iter()
+                .map(|s| {
+                    let loaded = s.icon.as_ref().and_then(|spec| super::load_icon(spec, 32)).is_some();
+                    format!("{} (spec {}, loaded {}, {} below)", s.title, s.icon.is_some(), loaded, s.sub.len())
+                })
+                .collect();
             println!("{what}: {line:?}");
         }
         let _ = std::fs::remove_dir_all(dir);

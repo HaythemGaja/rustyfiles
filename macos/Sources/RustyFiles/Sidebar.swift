@@ -462,6 +462,8 @@ final class SidebarListView: HoverView {
             } else if isSelected && (!hasLens || !AppSettings.isGlass) {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection)
                 Draw.selectionPill(in: r, accent: p.accent)
+            } else if isSelected && !p.dark {
+                Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
             }

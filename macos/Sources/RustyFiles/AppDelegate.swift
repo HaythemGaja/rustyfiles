@@ -15,9 +15,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Updater.start()
         GlobalHotKey.apply()
         MountWatcher.start()
-        // Sizes and dates in rf-core's English wording until the interface is translated.
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
+        // with its own words where it has them: "Przed chwilą", "5 min temu", "1,50 MB"
+        setFormatWords(language: Bundle.main.preferredLocalizations.first ?? "en",
+                       now: String(localized: "just now"), minute: String(localized: "{n} min ago"),
+                       hour: String(localized: "{n} h ago"), day: String(localized: "{n} d ago"))
         AppSettings.apply()
         // RF_NOFERRY (development): a second copy of the app must not join the network as this Mac
         if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }

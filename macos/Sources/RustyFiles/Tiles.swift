@@ -104,6 +104,11 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
     var isSelected = false { didSet { needsDisplay = true } }
+    /// Appearance › Alternating row colors, in List: whether the tile stands on a shaded line.
+    /// Asked when the tile draws, since the line a tile is on changes with the layout.
+    var onStripedLine: (() -> Bool)?
+    /// (a tile moved by the layout may now be on the other kind of line)
+    override var frame: NSRect { didSet { if style == .list && frame.origin != oldValue.origin { needsDisplay = true } } }
     var isThumbnail = false { didSet { picture.layer?.cornerRadius = isThumbnail ? 4 : 0 } }
 
     override init(frame: NSRect) {
@@ -193,7 +198,10 @@ final class TileView: HoverView, NSViewToolTipOwner {
             path.lineWidth = 1
             path.stroke()
         } else if hovered {
-            p.hover.setFill()
+            (style == .list && AppSettings.alternatingRows ? p.stripeHover : p.hover).setFill()
+            path.fill()
+        } else if onStripedLine?() == true {
+            p.stripe.setFill()
             path.fill()
         }
     }
@@ -209,6 +217,12 @@ final class TileItem: NSCollectionViewItem {
         view = TileView(frame: NSRect(origin: .zero, size: ViewMode.tiles.cellSize))
         textField = tile.label
         imageView = tile.picture
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        tile.hoverPoint = nil
+        tile.hovered = false
     }
 
     override var isSelected: Bool { didSet { tile.isSelected = isSelected } }
@@ -306,6 +320,17 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) { list?.beginQuickLook(panel) }
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) { list?.endQuickLook(panel) }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        let p = Palette.of(self)
+        for item in visibleItems() {
+            guard let t = item as? TileItem else { continue }
+            t.tile.label.textColor = p.text
+            t.tile.facts.textColor = p.textSecondary
+            t.tile.needsDisplay = true
+        }
+    }
 }
 
 /// A group's header in the grid: the title in the accent, medium, then a line (the list's

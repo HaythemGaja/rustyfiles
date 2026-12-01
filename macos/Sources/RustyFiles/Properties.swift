@@ -739,6 +739,8 @@ final class PropertiesBackground: FlippedView {
         Palette.of(self).contentBg.setFill()
         dirtyRect.fill()
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// A card: the tile colour, rounded, with a hairline border.

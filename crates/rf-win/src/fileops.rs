@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
@@ -119,21 +119,63 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
 fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let op_kind = if kind == Transfer::Copy { Op::Copy } else { Op::Move };
     needs_shell(op_kind)?;
-    let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
-    engine(op_kind, move |life| {
-        let op = new_op(flags)?;
-        let dest = item(&dest_dir)?;
-        for s in &sources {
-            let it = item(s)?;
-            unsafe {
-                match kind {
-                    Transfer::Copy => op.CopyItem(&it, &dest, PCWSTR::null(), None)?,
-                    Transfer::Move => op.MoveItem(&it, &dest, PCWSTR::null(), None)?,
+    let run = move |sources: &[PathBuf], extra: u32, tracker: Arc<Tracker>| {
+        let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
+        engine(op_kind, move |life| {
+            let op = new_op(flags | extra)?;
+            let dest = item(&dest_dir)?;
+            for s in &sources {
+                let it = item(s)?;
+                unsafe {
+                    match kind {
+                        Transfer::Copy => op.CopyItem(&it, &dest, PCWSTR::null(), None)?,
+                        Transfer::Move => op.MoveItem(&it, &dest, PCWSTR::null(), None)?,
+                    }
                 }
             }
+            perform_tracked(&op, tracker, life)
+        })
+    };
+    // (a copy leaves its sources where they are, so what is left to do cannot be told from them: copies as before)
+    match kind {
+        Transfer::Move if tracker.in_use.is_some() => quietly(sources.to_vec(), Held::Move, tracker, run),
+        _ => run(sources, 0, tracker),
+    }
+}
+
+/// A delete or a move with the shell's error windows off (`FOF_NOERRORUI`). When items another program holds were left, the app is
+/// asked (`Tracker::in_use`, its own "in use" window, which may close those programs) and the items still there are tried again;
+/// when other items failed (one that needs administrator rights), the ones still there go once more through the engine with its own
+/// windows, as before. What is "left" is told by what still exists of the items asked for: a deleted or moved item is gone from there.
+fn quietly(
+    mut items: Vec<PathBuf>,
+    held: Held,
+    tracker: Arc<Tracker>,
+    run: impl Fn(&[PathBuf], u32, Arc<Tracker>) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    loop {
+        tracker.failures.lock().unwrap().clear();
+        let r = run(&items, FOF_NOERRORUI.0 as u32, tracker.clone());
+        let failures = std::mem::take(&mut *tracker.failures.lock().unwrap());
+        if failures.is_empty() || tracker.cancel.load(Ordering::Relaxed) {
+            return r;
         }
-        perform_tracked(&op, tracker, life)
-    })
+        let left: Vec<PathBuf> = items.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
+        log::info!("{held:?}: {} failure(s) {:?}, {} item(s) left", failures.len(), failures.iter().map(|(h, _)| h.0).collect::<Vec<_>>(), left.len());
+        if left.is_empty() {
+            return r;
+        }
+        if failures.iter().any(|(h, _)| in_use(*h)) {
+            if let Some(ask) = &tracker.in_use {
+                if ask(&left, held) {
+                    items = left;
+                    continue;
+                }
+                return Ok(false);
+            }
+        }
+        return run(&left, 0, tracker);
+    }
 }
 
 /// Delete to the recycle bin (`permanent = false`) or permanently (Windows asks for confirmation).
@@ -156,14 +198,17 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
         return Ok(done);
     }
     needs_shell(op_kind)?;
-    let paths = paths.to_vec();
-    engine(op_kind, move |life| {
-        let op = new_op(flags)?;
-        for p in &paths {
-            unsafe { op.DeleteItem(&item(p)?, None)? };
-        }
-        perform_tracked(&op, tracker, life)
-    })
+    let run = move |paths: &[PathBuf], extra: u32, tracker: Arc<Tracker>| {
+        let paths = paths.to_vec();
+        engine(op_kind, move |life| {
+            let op = new_op(flags | extra)?;
+            for p in &paths {
+                unsafe { op.DeleteItem(&item(p)?, None)? };
+            }
+            perform_tracked(&op, tracker, life)
+        })
+    };
+    if tracker.in_use.is_some() { quietly(paths.to_vec(), Held::Delete, tracker, run) } else { run(paths, 0, tracker) }
 }
 
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
@@ -174,13 +219,54 @@ pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
         rename_no_replace(path, &to)?;
         return Ok(true);
     }
-    let (path, new_name) = (path.to_path_buf(), new_name.to_string());
-    engine(Op::Rename, move |life| {
-        let op = new_op(FOF_ALLOWUNDO.0 as u32 | FOFX_ADDUNDORECORD.0)?;
-        let w = wide(&new_name);
-        unsafe { op.RenameItem(&item(&path)?, PCWSTR(w.as_ptr()), None)? };
-        perform_tracked(&op, quiet_tracker(), life)
-    })
+    // First with the shell's error windows off: an item another program holds comes back as `InUse`, and the app says so in its own
+    // window, naming the programs (the user, 2026-12-01: Windows' "Folder In Use" came up instead of ours). Any other failure (a folder
+    // that needs administrator rights) goes through the shell's own windows again, as before.
+    let tracker = quiet_tracker();
+    let quiet = {
+        let (path, new_name, tracker) = (path.to_path_buf(), new_name.to_string(), tracker.clone());
+        engine(Op::Rename, move |life| rename_op(&path, &new_name, FOF_NOERRORUI.0 as u32, tracker, life))
+    };
+    let failures = tracker.failures.lock().unwrap().clone();
+    log::debug!("rename: quiet try {quiet:?}, failures {failures:?}");
+    match quiet {
+        Ok(true) if failures.is_empty() => Ok(true),
+        Err(e) if failures.iter().any(|(h, _)| in_use(*h)) || e.downcast_ref::<windows::core::Error>().is_some_and(|w| in_use(w.code())) => Err(InUse.into()),
+        _ if failures.iter().any(|(h, _)| in_use(*h)) => Err(InUse.into()),
+        Ok(false) if failures.is_empty() => Ok(false),
+        _ => {
+            let (path, new_name) = (path.to_path_buf(), new_name.to_string());
+            engine(Op::Rename, move |life| rename_op(&path, &new_name, 0, quiet_tracker(), life))
+        }
+    }
+}
+
+fn rename_op(path: &Path, new_name: &str, extra: u32, tracker: Arc<Tracker>, life: Arc<Life>) -> anyhow::Result<bool> {
+    let op = new_op(FOF_ALLOWUNDO.0 as u32 | FOFX_ADDUNDORECORD.0 | extra)?;
+    let w = wide(new_name);
+    unsafe { op.RenameItem(&item(path)?, PCWSTR(w.as_ptr()), None)? };
+    perform_tracked(&op, tracker, life)
+}
+
+/// An item is open in another program (or held by one), so it can't be renamed, moved or deleted now: where the shell's engine
+/// would have shown its "File In Use" / "Folder In Use" window, the app shows its own (`rf_win::lockers` names the programs).
+#[derive(Debug)]
+pub struct InUse;
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the item is open in another program")
+    }
+}
+
+impl std::error::Error for InUse {}
+
+/// The engine's and Windows' codes for an item another program holds.
+pub fn in_use(hr: HRESULT) -> bool {
+    use windows::Win32::UI::Shell::{COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC};
+    const SHARING_VIOLATION: HRESULT = HRESULT(0x80070020_u32 as i32);
+    const LOCK_VIOLATION: HRESULT = HRESULT(0x80070021_u32 as i32);
+    [SHARING_VIOLATION, LOCK_VIOLATION, COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_SHARING_VIOLATION_DEST].contains(&hr)
 }
 
 /// Plain rename that fails instead of silently replacing an existing target
@@ -300,6 +386,19 @@ pub struct Tracker {
     /// destination; `None` cancels the operation. Without it, both are kept.
     #[allow(clippy::type_complexity)]
     pub ask: Option<Box<dyn Fn(&[crate::fastcopy::Conflict]) -> Option<Vec<crate::fastcopy::Resolve>> + Send + Sync>>,
+    /// What the shell's engine said for each item it could not do, and the item (with `FOF_NOERRORUI` it says nothing on the screen).
+    pub failures: std::sync::Mutex<Vec<(HRESULT, Option<PathBuf>)>>,
+    /// Asked (on the worker thread, blocking) about items another program holds, which a delete or a move could not do: the app
+    /// shows its own "in use" window (it may close the programs) and answers whether to try them again. Without it, the shell's own
+    /// "File In Use" window comes up as before.
+    pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
+}
+
+/// What a delete or a move was doing when an item turned out to be held by another program (for the app's "in use" window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Delete,
+    Move,
 }
 
 impl Tracker {
@@ -325,6 +424,8 @@ impl Tracker {
             limit: Default::default(),
             verify: Default::default(),
             ask: None,
+            failures: Default::default(),
+            in_use: None,
         }
     }
 }
@@ -360,7 +461,11 @@ impl Sink {
         if self.tracker.cancel.load(Ordering::Relaxed) { Err(E_ABORT.into()) } else { Ok(()) }
     }
     fn record(&self, hr: HRESULT, src: Ref<IShellItem>, created: Ref<IShellItem>) {
-        if hr.is_ok() {
+        if hr.is_err() {
+            self.tracker.failures.lock().unwrap().push((hr, fs_path(src)));
+            return;
+        }
+        {
             if let (Some(a), Some(b)) = (fs_path(src), fs_path(created)) {
                 self.tracker.results.lock().unwrap().push((a, b));
             }
@@ -383,7 +488,12 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn StartOperations(&self) -> windows_core::Result<()> { self.life.signal(); Ok(()) }
     fn FinishOperations(&self, _hr: HRESULT) -> windows_core::Result<()> { Ok(()) }
     fn PreRenameItem(&self, _f: u32, item: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }
-    fn PostRenameItem(&self, _f: u32, _i: Ref<IShellItem>, _n: &PCWSTR, _hr: HRESULT, _c: Ref<IShellItem>) -> windows_core::Result<()> { self.check() }
+    fn PostRenameItem(&self, _f: u32, i: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, _c: Ref<IShellItem>) -> windows_core::Result<()> {
+        if hr.is_err() {
+            self.tracker.failures.lock().unwrap().push((hr, fs_path(i)));
+        }
+        self.check()
+    }
     fn PreMoveItem(&self, _f: u32, item: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }
     fn PostMoveItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, c: Ref<IShellItem>) -> windows_core::Result<()> { self.record(hr, i, c); self.check() }
     fn PreCopyItem(&self, _f: u32, item: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }

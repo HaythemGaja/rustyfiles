@@ -25,6 +25,8 @@ use crate::shell::ensure_com;
 
 /// "This PC": its non-file-system children are the devices (phones, cameras).
 pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+/// Windows' Network folder: the computers and devices found on the local network (issue 468).
+pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 
 /// One child of a shell folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,9 +162,10 @@ fn child_of(item: &IShellItem) -> Option<ShellChild> {
     Some(ShellChild { name, parsing, is_folder, fs_path, size, modified_ms })
 }
 
-fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+fn enumerate(item: &IShellItem, per_batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
     let en: IEnumShellItems = unsafe { item.BindToHandler(None, &BHID_EnumItems)? };
     let mut total = 0;
+    let per_batch = per_batch.clamp(1, 32);
     loop {
         if cancel() {
             break;
@@ -170,7 +173,7 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
         let mut buf: [Option<IShellItem>; 32] = Default::default();
         let mut got = 0u32;
         // S_FALSE with fewer items than asked = the end
-        let _ = unsafe { en.Next(&mut buf, Some(&mut got)) };
+        let _ = unsafe { en.Next(&mut buf[..per_batch], Some(&mut got)) };
         if got == 0 {
             break;
         }
@@ -179,7 +182,7 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
         if !batch.is_empty() {
             on_batch(batch);
         }
-        if got < 32 {
+        if (got as usize) < per_batch {
             break;
         }
     }
@@ -192,7 +195,33 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
 pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
     // (which of the two steps failed goes to the log: a report's screenshot shows only the shell's message, issue 49)
     let item = bind(parsing).inspect_err(|e| log::warn!("shell folder: could not open {parsing}: {e:#}"))?;
-    enumerate(&item, cancel, on_batch).inspect_err(|e| log::warn!("shell folder: could not list {parsing}: {e:#}"))
+    // Windows' Network folder finds computers one by one, seconds apart: each is handed on as it comes, not 32 at a time (issue 468:
+    // "In Windows Explorer, computers appear progressively as they are discovered")
+    let per_batch = if parsing.eq_ignore_ascii_case(NETWORK) { 1 } else { 32 };
+    enumerate(&item, per_batch, cancel, on_batch).inspect_err(|e| log::warn!("shell folder: could not list {parsing}: {e:#}"))
+}
+
+/// The children of a folder as one line each (`folder flag \t parsing name \t name`), to keep the last list of a slow folder between
+/// runs (the Network folder, issue 468). Sizes and dates are left out.
+pub fn to_lines(children: &[ShellChild]) -> String {
+    children
+        .iter()
+        .filter(|c| !c.parsing.contains(['\t', '\n']) && !c.name.contains(['\t', '\n']))
+        .map(|c| format!("{}\t{}\t{}\n", u8::from(c.is_folder), c.parsing, c.name))
+        .collect()
+}
+
+/// [`to_lines`] read back; lines that don't parse are skipped.
+pub fn from_lines(text: &str) -> Vec<ShellChild> {
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\t');
+            let folder = parts.next()? == "1";
+            let parsing = parts.next().filter(|p| !p.is_empty())?.to_string();
+            let name = parts.next()?.to_string();
+            Some(ShellChild { name, parsing, is_folder: folder, fs_path: None, size: None, modified_ms: None })
+        })
+        .collect()
 }
 
 /// The shell's name for a folder (what an address bar would show).
@@ -258,7 +287,7 @@ pub fn browsable(s: &str) -> Option<Place> {
 pub fn devices() -> Vec<ShellChild> {
     let mut out = Vec::new();
     let Ok(pc) = bind(THIS_PC) else { return out };
-    let _ = enumerate(&pc, &|| false, &mut |b| out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder)));
+    let _ = enumerate(&pc, 32, &|| false, &mut |b| out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder)));
     out.retain(|c| !is_applet(&c.parsing));
     out
 }
@@ -328,7 +357,16 @@ mod tests {
     use super::*;
 
     const LIBRARIES: &str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}";
-    const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+
+    #[test]
+    fn a_kept_list_reads_back() {
+        let kids = vec![
+            ShellChild { name: "NAS".into(), parsing: r"\\NAS".into(), is_folder: true, fs_path: None, size: None, modified_ms: None },
+            ShellChild { name: "Printer".into(), parsing: "::{X}\\uuid:1".into(), is_folder: false, fs_path: None, size: None, modified_ms: None },
+        ];
+        assert_eq!(from_lines(&to_lines(&kids)), kids);
+        assert!(from_lines("garbage\n\t\t\n").is_empty());
+    }
 
     #[test]
     fn libraries_list_and_parsing_names_round_trip() {

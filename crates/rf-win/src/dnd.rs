@@ -38,14 +38,34 @@ pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
 }
 
 /// Shell data object for items that share one parent folder.
+///
+/// The folder is bound once and each item is parsed by its name inside it. Parsing each full path from the desktop down
+/// (`SHParseDisplayName`) took 1.5 ms an item: 30 s for 20,000 files (issue 674: 38,000 pictures froze the window for seconds and
+/// the drag never began, the button was let go before it was ready). Where an item can't be parsed by its name (a shell namespace
+/// that only knows full paths), its full path is parsed as before.
 pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
+    use windows::Win32::UI::Shell::{IShellFolder, SHGetDesktopFolder};
     anyhow::ensure!(!items.is_empty(), "no items");
     let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
     let folder = parse(parent)?;
     // Same-folder items only (child pidls are relative to `folder`).
     let items: Vec<&PathBuf> = items.iter().filter(|p| p.parent() == Some(parent)).collect();
-    let abs: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<anyhow::Result<_>>()?;
-    let children: Vec<*const ITEMIDLIST> = abs.iter().map(|p| unsafe { ILFindLastID(p.0) as *const _ }).collect();
+    let shell_folder: Option<IShellFolder> = unsafe { SHGetDesktopFolder().and_then(|d| d.BindToObject(folder.0, None)).ok() };
+    // (each kept whole: relative ones are the child itself, full ones give their last part)
+    let mut kept: Vec<(Pidl, bool)> = Vec::with_capacity(items.len());
+    for p in &items {
+        let by_name = shell_folder.as_ref().zip(p.file_name()).and_then(|(sf, name)| {
+            let w: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe { sf.ParseDisplayName(HWND::default(), None, PCWSTR(w.as_ptr()), None, &mut child, std::ptr::null_mut()) }.ok()?;
+            (!child.is_null()).then_some(Pidl(child))
+        });
+        kept.push(match by_name {
+            Some(c) => (c, true),
+            None => (parse(p)?, false),
+        });
+    }
+    let children: Vec<*const ITEMIDLIST> = kept.iter().map(|(p, relative)| if *relative { p.0 as *const _ } else { unsafe { ILFindLastID(p.0) as *const _ } }).collect();
     Ok(unsafe { SHCreateDataObject(Some(folder.0), Some(&children), None)? })
 }
 
@@ -125,6 +145,11 @@ static DRAGS: AtomicU32 = AtomicU32::new(0);
 /// A drag of ours is running now (its picture belongs on the screen).
 static DRAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a drag of ours is running now (a drop on our own window then comes from us).
+pub fn our_drag_running() -> bool {
+    DRAGGING.load(Ordering::SeqCst)
+}
+
 /// Hides a drag picture left on the screen when no drag of ours runs: the app calls it on a click in its windows and when one comes to
 /// the front. Issue 80: switching windows with Alt+Tab in the middle of a drag (into a browser) could leave the picture after every
 /// clean-up at the drag's end, until rustyfiles was restarted; now the next click or the next time rustyfiles is in front puts it away.
@@ -187,7 +212,21 @@ pub fn hide_drag_images() -> usize {
 
 /// Explorer's default for a plain drag: same volume → move, otherwise copy.
 /// Ctrl forces copy, Shift forces move.
+/// What a drag without Ctrl or Shift does (Settings › Files and folders; issue 466: "Choose if a mouse file drag does a move or a copy").
+/// 0: as Windows does (a move on the same drive, else a copy), 1: always a move, 2: always a copy. Ctrl and Shift still decide.
+static PLAIN_DRAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`PLAIN_DRAG`] (from the settings).
+pub fn set_plain_drag(kind: u8) {
+    PLAIN_DRAG.store(kind.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn default_transfer(sources: &[PathBuf], dest_dir: &Path, ctrl: bool, shift: bool) -> Transfer {
+    transfer_with(sources, dest_dir, ctrl, shift, PLAIN_DRAG.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`default_transfer`] with the plain-drag setting given (`plain`, see [`PLAIN_DRAG`]).
+fn transfer_with(sources: &[PathBuf], dest_dir: &Path, ctrl: bool, shift: bool, plain: u8) -> Transfer {
     // (a drag that was started copy-only, the Start panel's recommended files, is copied by our own windows as well: not even Shift moves it)
     if copy_only_at(sources, Instant::now()) {
         return Transfer::Copy;
@@ -197,6 +236,11 @@ pub fn default_transfer(sources: &[PathBuf], dest_dir: &Path, ctrl: bool, shift:
     }
     if shift {
         return Transfer::Move;
+    }
+    match plain {
+        1 => return Transfer::Move,
+        2 => return Transfer::Copy,
+        _ => {}
     }
     let vol = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
     match sources.first() {
@@ -228,6 +272,12 @@ mod tests {
         assert_eq!(default_transfer(&src, Path::new(r"D:\b"), false, false), Transfer::Copy);
         assert_eq!(default_transfer(&src, Path::new(r"D:\b"), false, true), Transfer::Move);
         assert_eq!(default_transfer(&src, Path::new(r"C:\b"), true, false), Transfer::Copy);
+        // the setting for a plain drag (issue 466); Ctrl and Shift still win
+        assert_eq!(transfer_with(&src, Path::new(r"C:"), false, false, 2), Transfer::Copy);
+        assert_eq!(transfer_with(&src, Path::new(r"C:"), false, true, 2), Transfer::Move);
+        assert_eq!(transfer_with(&src, Path::new(r"D:"), false, false, 1), Transfer::Move);
+        assert_eq!(transfer_with(&src, Path::new(r"D:"), true, false, 1), Transfer::Copy);
+        assert_eq!(transfer_with(&src, Path::new(r"D:"), false, false, 0), Transfer::Copy);
         assert!(is_invalid_drop(&src, Path::new(r"C:\a")));
         assert!(is_invalid_drop(&[PathBuf::from(r"C:\a")], Path::new(r"C:\a\sub")));
         assert!(!is_invalid_drop(&src, Path::new(r"C:\b")));

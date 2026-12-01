@@ -2,7 +2,7 @@
 //!
 //! Windows describes a locale's formats as patterns (`HH:mm`, `h:mm tt`, `dd.MM.yyyy`, `M/d/yyyy`). [`format_pattern`] fills one in
 //! for a given moment (pure, tested with the Turkish and the US patterns); [`system_lines`] reads the patterns of the user's locale
-//! and the local time and puts the two together. [`ms_until_next_minute`] says when the lines can next change.
+//! and the local time and puts the two together. [`ms_until_next_minute`] says when the lines without seconds can next change.
 
 /// A moment of local time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,10 +161,16 @@ pub fn long_date() -> Option<String> {
     (n > 1).then(|| crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
 }
 
-/// The clock as the island shows it now. The formats can change while the app runs (the user switches region settings): read
-/// them again with [`system_formats`] now and then (at every minute change is cheap) rather than keeping them for ever.
-pub fn system_lines() -> ClockLines {
-    lines(&local_time(), &system_formats())
+/// The clock as the island shows it now, with or without the seconds (with them the time is in the user's long form). The
+/// formats can change while the app runs (the user switches region settings): read them again with [`system_formats`] now and
+/// then (at every minute change is cheap) rather than keeping them for ever.
+pub fn system_lines(seconds: bool) -> ClockLines {
+    use windows::Win32::Globalization::LOCALE_STIMEFORMAT;
+    let mut f = system_formats();
+    if seconds {
+        f.time = locale_string(LOCALE_STIMEFORMAT).unwrap_or_else(|| "HH:mm:ss".into());
+    }
+    lines(&local_time(), &f)
 }
 
 #[cfg(test)]
@@ -233,8 +239,10 @@ mod tests {
     /// Read-only: the machine's own formats make two non-empty lines.
     #[test]
     fn system_clock_has_two_lines() {
-        let l = system_lines();
-        assert!(!l.time.is_empty() && !l.date.is_empty(), "{l:?}");
-        assert!(l.time.contains(':') || l.time.contains('.'), "{l:?}");
+        for seconds in [false, true] {
+            let l = system_lines(seconds);
+            assert!(!l.time.is_empty() && !l.date.is_empty(), "{l:?}");
+            assert!(l.time.contains(':') || l.time.contains('.'), "{l:?}");
+        }
     }
 }

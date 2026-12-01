@@ -5,8 +5,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -73,10 +74,28 @@ pub struct DialogView {
     /// The default button (the one Enter presses) and where it was drawn last: Windows' "Snap To" puts the pointer on it (issue 148).
     snap_ix: Option<usize>,
     snap_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The layout around a big symbol (see [`Rich`]); `None`: the plain one.
+    rich: Option<Rich>,
+    /// The window the dialog belongs to, when it is a window of its own on HyperGlass (see [`show_windowed`]); `None`: it is drawn
+    /// inside that window. The buttons' work runs in the owner either way.
+    owner: Option<AnyWindowHandle>,
+    glass: Option<crate::glass_watch::PopupGlass>,
+    _glass_watch: Option<Task<()>>,
     _sub: Option<Subscription>,
 }
 
-struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>)>);
+/// A dialog laid out around a big symbol, as Windows' own "File In Use" is: the symbol on the left; on the right the title, the item
+/// it is about (its icon, its name, the folder it is in), the message and a list (the programs that hold it).
+pub struct Rich {
+    pub symbol: IconName,
+    /// The item: its icon, its name, and where it is.
+    pub item: (IconName, SharedString, Option<SharedString>),
+    /// The list's heading and its rows (an icon, a text, a small text at the end).
+    pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
+}
+
+/// The dialog on show: the window it belongs to, the dialog, the focus to give back, and its own window when it has one.
+struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
 impl Global for Host {}
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
@@ -101,7 +120,7 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, choices, Vec::new(), buttons, window, cx)
+    show_inner(title, message, input, false, choices, Vec::new(), buttons, None, window, cx)
 }
 
 /// A plain notice with one button.
@@ -132,14 +151,44 @@ pub fn ask(title: impl Into<SharedString>, message: String, window: &mut Window,
     rx
 }
 
+/// A question with buttons of its own: the receiver gets the index of the button pressed. Escape, or a dialog put away some other
+/// way, drops the sender (the waiting side reads it as the last button, Cancel by custom).
+/// Laid out around a big symbol when `rich` is given ([`Rich`]).
+pub fn pick_rich(
+    title: impl Into<SharedString>,
+    message: String,
+    rich: Option<Rich>,
+    labels: Vec<(SharedString, Kind)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> futures::channel::oneshot::Receiver<usize> {
+    let (tx, rx) = futures::channel::oneshot::channel::<usize>();
+    let tx = Rc::new(std::cell::Cell::new(Some(tx)));
+    let buttons = labels
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (label, kind))| {
+            let tx = tx.clone();
+            Button::new(label, kind, move |_: Option<String>, _: &mut Window, _: &mut App| {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(ix);
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    show_inner(title, Some(message), None, false, Vec::new(), Vec::new(), buttons, rich, window, cx);
+    rx
+}
+
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), buttons, window, cx)
+    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), buttons, None, window, cx)
 }
 
 /// A dialog with a list of check boxes (a long list scrolls).
 pub fn show_checks(title: impl Into<SharedString>, message: Option<String>, checks: Vec<Check>, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, None, false, Vec::new(), checks, buttons, window, cx)
+    show_inner(title, message, None, false, Vec::new(), checks, buttons, None, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,11 +200,125 @@ fn show_inner(
     choices: Vec<Choice>,
     checks: Vec<Check>,
     buttons: Vec<Button>,
+    rich: Option<Rich>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let restore = window.focused(cx);
-    let view = cx.new(|cx| {
+    let parts = Parts { title: title.into(), message, input, masked, choices, checks, buttons, rich };
+    // on HyperGlass the dialog is a window of its own on the same glass (the user, 2026-12-01): a dialog drawn inside the window can
+    // only be a plain card over it
+    let owner_hwnd = crate::look::window::hwnd_of(window);
+    if crate::settings::materials_available() && crate::glass::shown(owner_hwnd) {
+        show_windowed(parts, restore, owner_hwnd, window, cx);
+        return;
+    }
+    let view = make_view(parts, None, window, cx);
+    snap_pointer(&view, window, cx);
+    focus_view(&view, window, cx);
+    cx.set_global(Host(Some((window.window_handle(), view, restore, None))));
+    window.refresh();
+}
+
+/// What a dialog is made of (see [`show_inner`]).
+struct Parts {
+    title: SharedString,
+    message: Option<String>,
+    input: Option<(String, String)>,
+    masked: bool,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    rich: Option<Rich>,
+}
+
+/// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it, on
+/// HyperGlass, as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`).
+fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, window: &mut Window, cx: &mut App) {
+    let owner = window.window_handle();
+    let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
+    let height = 220.;
+    let ob = window.bounds();
+    let origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    let dark = Palette::for_window(window).dark;
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
+        display_id: window.display(cx).map(|d| d.id()),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: theme::popup_material(true),
+        ..Default::default()
+    };
+    let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
+    let got = made.clone();
+    let opened = cx.open_window(opts, move |w, cx| {
+        let hwnd = crate::look::window::hwnd_of(w);
+        rf_win::window::set_dark_mode(hwnd, dark);
+        rf_win::window::set_owner(hwnd, owner_hwnd);
+        crate::glass::keep_out_of_capture(hwnd);
+        let view = make_view(parts, Some(owner), w, cx);
+        view.update(cx, |v, cx| {
+            v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
+            v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
+        });
+        snap_pointer(&view, w, cx);
+        focus_view(&view, w, cx);
+        rf_win::window::bring_to_front(hwnd);
+        *got.borrow_mut() = Some(view.clone());
+        view
+    });
+    let view = made.borrow_mut().take();
+    match (opened, view) {
+        (Ok(handle), Some(view)) => {
+            cx.set_global(Host(Some((owner, view, restore, Some(handle.into())))));
+            window.refresh();
+        }
+        (r, _) => {
+            if let Err(e) = r {
+                log::warn!("dialog window: {e:#}");
+            }
+        }
+    }
+}
+
+/// Windows' "Snap To" (Mouse settings: "Automatically move pointer to the default button in a dialog box", issue 148): its own
+/// dialogs put the pointer on their default button, so ours do too, once the dialog has come in (its animation is 160 ms).
+fn snap_pointer(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
+    if rf_win::sysparams::snap_to_default_button() {
+        let at = view.read(cx).snap_at.clone();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+                let _ = cx.update(|window, _| {
+                    let (Some(b), Some(hwnd)) = (at.get(), window_hwnd(window)) else { return };
+                    let k = window.scale_factor();
+                    let c = b.center();
+                    rf_win::sysparams::put_pointer_in(hwnd, (f32::from(c.x) * k).round() as i32, (f32::from(c.y) * k).round() as i32);
+                });
+            })
+            .detach();
+    }
+}
+
+fn focus_view(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
+    match view.read(cx).input.clone() {
+        Some(i) => i.update(cx, |s, cx| s.focus(window, cx)),
+        None => window.focus(&view.read(cx).focus.clone(), cx),
+    }
+}
+
+/// The dialog's width: the plain one, and the one around a big symbol.
+const PLAIN_W: f32 = 440.;
+const RICH_W: f32 = 520.;
+
+fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
+    let Parts { title, message, input, masked, choices, checks, buttons, rich } = parts;
+    cx.new(|cx| {
         let input = input.map(|(initial, placeholder)| {
             cx.new(|cx| {
                 let mut s = InputState::new(window, cx).placeholder(placeholder).masked(masked);
@@ -190,31 +353,13 @@ fn show_inner(
             keyed,
             snap_ix,
             snap_at: Rc::new(Cell::new(None)),
+            rich,
+            owner,
+            glass: None,
+            _glass_watch: None,
             _sub: sub,
         }
-    });
-    // Windows' "Snap To" (Mouse settings: "Automatically move pointer to the default button in a dialog box", issue 148): its own
-    // dialogs put the pointer on their default button, so ours do too, once the dialog has come in (its animation is 160 ms)
-    if rf_win::sysparams::snap_to_default_button() {
-        let at = view.read(cx).snap_at.clone();
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
-                let _ = cx.update(|window, _| {
-                    let (Some(b), Some(hwnd)) = (at.get(), window_hwnd(window)) else { return };
-                    let k = window.scale_factor();
-                    let c = b.center();
-                    rf_win::sysparams::put_pointer_in(hwnd, (f32::from(c.x) * k).round() as i32, (f32::from(c.y) * k).round() as i32);
-                });
-            })
-            .detach();
-    }
-    match view.read(cx).input.clone() {
-        Some(i) => i.update(cx, |s, cx| s.focus(window, cx)),
-        None => window.focus(&view.read(cx).focus.clone(), cx),
-    }
-    cx.set_global(Host(Some((window.window_handle(), view, restore))));
-    window.refresh();
+    })
 }
 
 fn window_hwnd(window: &Window) -> Option<isize> {
@@ -225,18 +370,57 @@ fn window_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
-pub fn current(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
-    let (handle, view, _) = cx.try_global::<Host>()?.0.as_ref()?;
-    (*handle == window.window_handle()).then(|| view.clone())
+/// What `window` paints over itself for the dialog on show: the dialog, or, when the dialog is a window of its own, a dim veil
+/// that takes the clicks (a click on it brings the dialog forward).
+pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
+    let (handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
+    if *handle != window.window_handle() {
+        return None;
+    }
+    Some(match popup {
+        None => view.clone().into_any_element(),
+        Some(popup) => {
+            let popup = *popup;
+            div()
+                .id("dialog-veil")
+                .absolute()
+                .inset_0()
+                .bg(hsla(0., 0., 0., 0.25))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = popup.update(cx, |_, w, _| w.activate_window());
+                })
+                .into_any_element()
+        }
+    })
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
-    if let Some(f) = restore {
-        window.focus(&f, cx);
+    let here = window.window_handle();
+    if let Some(popup) = popup {
+        if popup == here {
+            window.remove_window();
+        } else {
+            let _ = popup.update(cx, |_, w, _| w.remove_window());
+        }
     }
-    window.refresh();
+    let give_back = move |w: &mut Window, cx: &mut App| {
+        if let Some(f) = &restore {
+            w.focus(f, cx);
+        }
+        w.refresh();
+    };
+    if owner == here {
+        give_back(window, cx);
+    } else {
+        let _ = owner.update(cx, |_, w, cx| {
+            w.activate_window();
+            give_back(w, cx)
+        });
+    }
 }
 
 impl DialogView {
@@ -247,7 +431,12 @@ impl DialogView {
     fn press(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.buttons.get(ix) else { return };
         let (run, value) = (b.run.clone(), self.value(cx));
-        match run(value, window, cx) {
+        // (the button's work belongs to the window the dialog was asked from, also when the dialog is a window of its own)
+        let r = match self.owner {
+            Some(owner) => owner.update(cx, |_, w, cx| run(value, w, cx)).unwrap_or(Ok(())),
+            None => run(value, window, cx),
+        };
+        match r {
             Ok(()) => close(window, cx),
             Err(e) => {
                 self.error = Some(e.into());
@@ -318,6 +507,7 @@ impl DialogView {
 impl Render for DialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let windowed = self.owner.is_some();
         let mut buttons = h_flex().gap_2().justify_end();
         for (ix, b) in self.buttons.iter().enumerate() {
             let (bg, fg) = match b.kind {
@@ -395,7 +585,8 @@ impl Render for DialogView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
+            .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
+            .when(windowed, |d| d.items_start())
             .track_focus(&self.focus)
             .key_context(crate::actions::DIALOG_CTX)
             .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.step(1, window, cx)))
@@ -431,15 +622,18 @@ impl Render for DialogView {
             }))
             .child(
                 v_flex()
-                    .w(px(440.))
-                    .rounded(theme::RADIUS)
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow_lg()
+                    .relative()
+                    .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .when(!windowed, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
+                    // a window of its own: the glass is its surface, with the popups' wash over it, and it is as tall as this card
+                    .when(windowed, |d| {
+                        let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).unwrap_or(p.card_bg);
+                        d.bg(fill).child(canvas(fit_window, |_, _, _, _| {}).absolute().size_full())
+                    })
                     .overflow_hidden()
                     .text_color(p.text)
-                    .child(
+                    .children(self.rich.as_ref().map(|r| rich_body(&self.title, self.message.clone(), r, &p)))
+                    .when(self.rich.is_none(), |d| d.child(
                         v_flex()
                             .p_6()
                             .gap_3()
@@ -471,18 +665,94 @@ impl Render for DialogView {
                                     .bg(p.content_bg)
                                     .border_1()
                                     .border_color(if self.error.is_some() { p.danger } else { p.accent })
-                                    .child(Input::new(i).appearance(false).when(self.masked, |d| d.mask_toggle()))
+                                    .child(crate::text_menu::input(i).appearance(false).when(self.masked, |d| d.mask_toggle()))
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
-                    )
+                    ))
                     .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))
-                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mt(px(10. * (1. - t)))
+                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
+                        if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),
             )
     }
+}
+
+/// The colour of the big symbol: Windows' warning amber.
+const LOCK_AMBER: Hsla = Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. };
+
+/// A dialog in a window of its own: the window is made as tall as the dialog, keeping its middle where it was. After this paint
+/// (moving a window delivers its new size at once, which must not happen inside the paint).
+fn fit_window(card: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let hwnd = crate::look::window::hwnd_of(window);
+    let k = window.scale_factor();
+    let want = (f32::from(card.size.height) * k).round() as i32;
+    let Some((r, _)) = rf_win::window::rect(hwnd) else { return };
+    let have = r[3] - r[1];
+    if want > 0 && (want - have).abs() > 1 {
+        let top = r[1] + (have - want) / 2;
+        cx.defer(move |_| rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + want]));
+    }
+}
+
+/// The top of a [`Rich`] dialog: the big symbol in a tinted square on the left; the title, the item, the message and the list on
+/// the right.
+fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &Palette) -> impl IntoElement {
+    let (icon, name, place) = r.item.clone();
+    h_flex()
+        .p_6()
+        .gap_5()
+        .items_start()
+        .child(
+            div()
+                .size(px(64.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(16.))
+                .bg(Hsla { a: 0.14, ..LOCK_AMBER })
+                .child(Icon::new(r.symbol).size(px(34.)).text_color(LOCK_AMBER)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .child(Icon::new(icon).size(px(28.)).flex_shrink_0().text_color(p.accent))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_ellipsis().overflow_hidden().whitespace_nowrap().child(name))
+                                .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
+                        ),
+                )
+                .children(message.map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                .children(r.list.clone().map(|(heading, rows)| {
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(heading))
+                        .children(rows.into_iter().map(|(ic, text, end)| {
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .py_1()
+                                .child(Icon::new(ic).size(px(16.)).flex_shrink_0().text_color(p.text_secondary))
+                                .child(div().flex_1().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(text))
+                                .child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(end))
+                        }))
+                })),
+        )
 }
 
 /// The button after `from` going `step` (round); from none: the first going forward, the last going back.

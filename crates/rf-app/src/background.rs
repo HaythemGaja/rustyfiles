@@ -16,6 +16,12 @@ static TRAY_ON: AtomicBool = AtomicBool::new(false);
 /// Operations shorter than this never notify.
 const NOTIFY_AFTER: Duration = Duration::from_secs(10);
 
+/// The argument of the start at sign-in (`rf_win::dialogs::set_start_with_windows`): the app starts with no window. What runs in the
+/// background starts as at any start (the Dock, DirectLook, the update check, the tray icon when the setting has it); the first window
+/// comes when the user opens rustyfiles, at once, since the process is already there. A start like this while rustyfiles already runs
+/// only greets it (`search_pipe::START_MSG`, which opens nothing).
+pub const START_ARG: &str = "--background";
+
 pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
@@ -138,8 +144,11 @@ pub fn quit_all(cx: &mut App) {
     if rf_win::engine_guard::shell_present() {
         crate::dock::control::stop_now();
     }
-    // (sent here and now, not from a thread of its own: this process is about to end)
-    rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+    // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
+    // Space key in Explorer and on the desktop (issue 681: after an Exit, Space in Explorer no longer worked until the next sign-in).
+    if !crate::look::config::LookSettings::load().stays_alone() {
+        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+    }
     crate::workspace::save_all_sessions(cx);
     let windows = cx.windows();
     if !crate::workspace::any_main_window(cx) {

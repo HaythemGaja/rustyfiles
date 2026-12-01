@@ -55,5 +55,11 @@ windows.workspace = true
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
 
+[dev-dependencies]
+png = "0.18"
+flate2.workspace = true
+memchr = "2"
+zstd.workspace = true
+
 [build-dependencies]
 embed-resource = "3"

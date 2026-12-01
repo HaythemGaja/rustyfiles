@@ -274,9 +274,11 @@ extension SettingsContent {
                 control: .toggle(get: { AppSettings.keepRunning }, set: { AppSettings.keepRunning = $0 })),
             .card(
                 title: String(localized: "Default file manager"),
-                detail: DefaultFileManager.isDefault
+                detail: !DefaultFileManager.isDefault
+                    ? String(localized: "Make other apps’ “Show in Finder” and the folders they open come to rustyfiles. The Dock, the desktop and Open / Save panels stay Finder’s.")
+                    : DefaultFileManager.opensFolders
                     ? String(localized: "rustyfiles opens the folders other apps show (“Show in Finder”) and open. The Dock, the desktop and Open / Save panels stay Finder’s.")
-                    : String(localized: "Make other apps’ “Show in Finder” and the folders they open come to rustyfiles. The Dock, the desktop and Open / Save panels stay Finder’s."),
+                    : String(localized: "rustyfiles opens what other apps show (“Show in Finder”). The folders they open stay with Finder: macOS would not hand them over. The Dock, the desktop and Open / Save panels stay Finder’s."),
                 icon: "folder-open",
                 control: .buttons(DefaultFileManager.isDefault
                     ? [(String(localized: "Give it back to Finder"), { DefaultFileManager.giveBack() })]
@@ -366,8 +368,18 @@ enum ArchiveDefaults {
 enum DefaultFileManager {
     private static var id: String { Bundle.main.bundleIdentifier ?? "com.rustyfiles.mac" }
 
+    /// (Read from the global domain itself: `UserDefaults(suiteName: UserDefaults.globalDomain)`
+    /// is nil, so this was always false, the button never turned into "Give it back to Finder"
+    /// and a click seemed to do nothing.)
     static var isDefault: Bool {
-        UserDefaults(suiteName: UserDefaults.globalDomain)?.string(forKey: "NSFileViewer") == id
+        UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["NSFileViewer"] as? String == id
+    }
+
+    /// Whether the folders other apps open come here too. macOS can refuse to hand folders over
+    /// (macOS 27.3 refuses any new default app for folders, Finder included): then only
+    /// "Show in Finder" comes here, and the card must not say more.
+    static var opensFolders: Bool {
+        NSWorkspace.shared.urlForApplication(toOpen: .folder).flatMap { Bundle(url: $0)?.bundleIdentifier } == id
     }
 
     private static func defaults(_ args: [String]) {

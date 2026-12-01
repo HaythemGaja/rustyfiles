@@ -154,7 +154,7 @@ final class LayoutTile: HoverView {
             Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
         }
         Draw.icon(mode.icon, in: NSRect(x: 0, y: 8, width: bounds.width, height: 20), size: 18, color: isOn ? p.accent : p.text)
-        Draw.text(mode.title, in: NSRect(x: 2, y: 32, width: bounds.width - 4, height: 14), font: NSFont.systemFont(ofSize: 10), color: p.textSecondary, align: .center)
+        Draw.text(mode.title, in: NSRect(x: 2, y: 32, width: bounds.width - 4, height: 14), font: NSFont.systemFont(ofSize: 10, weight: isOn ? .medium : .regular), color: isOn ? p.text : p.textSecondary, align: .center)
     }
 
     override func mouseUp(with event: NSEvent) { onPick?() }

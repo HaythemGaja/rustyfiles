@@ -160,6 +160,17 @@ impl Palette {
         }
     }
 
+    /// The shade of every other row with Settings → "Alternating row colors": a faint wash of the text color, so it shows on any
+    /// theme, light, dark or the user's own.
+    pub fn stripe(&self) -> Hsla {
+        Hsla { a: if self.dark { 0.035 } else { 0.03 }, ..self.text }
+    }
+
+    /// `hover` over a striped row: the same step darker (or lighter) than the stripe as `hover` is over a plain row.
+    pub fn stripe_hover(&self) -> Hsla {
+        Hsla { a: self.hover.a + self.stripe().a, ..self.hover }
+    }
+
     pub fn for_window(window: &Window) -> Self {
         let mut p = match crate::settings::theme_override() {
             crate::settings::ThemePref::Light => Self::light(),
@@ -172,30 +183,8 @@ impl Palette {
         };
         let explorer_look = crate::settings::windows_file_explorer_theme();
         if explorer_look && !p.dark {
-            p.titlebar_bg = hex(0xE8E8E8);
-            p.sidebar_bg = hex(0xFFFFFF);
-            p.content_bg = hex(0xFFFFFF);
-            p.address_bg = hex(0xF0F5F9);
-            p.toolbar_bg = hex(0xFCFDFF);
-            p.tab_active = hex(0xF8F8F8);
-        }
-        if explorer_look && !p.dark && window.is_window_active() {
-            p.titlebar_bg = hex(0xCCDEEC);
-            p.tab_active = hex(0xF0F5F9);
-        }
-        // The Explorer look in the light theme keeps the title and tab strip on the material, as Explorer itself does (Mica, or Mica
-        // Alt tinted by the wallpaper): its fixed greys covered the material, and the window looked solid whatever was chosen (issue
-        // 390; the dark theme's strip was see-through already). Where there is no material, or "Solid" is chosen, the greys stay.
-        if explorer_look && !p.dark && crate::settings::materials_available() && !crate::settings::solid_backdrop() {
-            p.titlebar_bg.a = 0.0;
-            // ... and the rest of the window too, as the dark theme's does: the sidebar on the material, the content on the light
-            // theme's translucent layer, the bars in their own tones but see-through. Opaque white, the chosen material showed in
-            // the title strip only (issue 390, Hypixice on 1.0.2).
-            let light = Self::light();
-            p.sidebar_bg = light.sidebar_bg;
-            p.content_bg = light.content_bg;
-            p.address_bg.a = 0.55;
-            p.toolbar_bg.a = 0.55;
+            let material = light_explorer_uses_material();
+            apply_explorer_light(&mut p, window.is_window_active(), material);
         }
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica
@@ -238,6 +227,38 @@ impl Palette {
     }
 }
 
+/// Whether the light Windows File Explorer look lets a backdrop material (Mica, Mica Alt, Acrylic) show through.
+pub fn light_explorer_uses_material() -> bool {
+    !crate::settings::solid_backdrop()
+}
+
+/// Applies the light Windows File Explorer look palette overrides.
+///
+/// With a backdrop material (`material`), the titlebar, address bar, toolbar, sidebar, content pane and active tab keep the light
+/// palette's translucent fills so the chosen material shows continuously across the window just as in the dark theme (issue 390).
+/// Without materials, or when "Solid" is chosen, Explorer's opaque light colours stay.
+fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
+    if p.dark {
+        return;
+    }
+    if material {
+        let light = Palette::light();
+        p.titlebar_bg = light.titlebar_bg;
+        p.sidebar_bg = light.sidebar_bg;
+        p.content_bg = light.content_bg;
+        p.address_bg = light.address_bg;
+        p.toolbar_bg = light.toolbar_bg;
+        p.tab_active = light.tab_active;
+        return;
+    }
+    p.titlebar_bg = if window_active { hex(0xCCDEEC) } else { hex(0xE8E8E8) };
+    p.sidebar_bg = hex(0xFFFFFF);
+    p.content_bg = hex(0xFFFFFF);
+    p.address_bg = hex(0xF0F5F9);
+    p.toolbar_bg = hex(0xFCFDFF);
+    p.tab_active = if window_active { hex(0xF0F5F9) } else { hex(0xF8F8F8) };
+}
+
 /// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
 /// issue 24). There the palette paints the window itself (`settings::solid_backdrop`), and asking for "none" also switches off a
 /// blur-behind that an earlier choice may have left on the window. A see-through window (glass, an overlay) stays what it is.
@@ -247,6 +268,22 @@ pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAp
         _ if crate::settings::materials_available() => wanted,
         _ => WindowBackgroundAppearance::Opaque,
     }
+}
+
+/// [`window_material`] for a window other than the main one (Properties, Downloads, DirectLook): an opaque one with "ClearType text"
+/// while the material is Solid, so that GPUI draws its text with ClearType. These windows paint their own ground in Solid anyway.
+pub fn cleartype_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    if cleartype_solid() { WindowBackgroundAppearance::Opaque } else { window_material(wanted) }
+}
+
+/// Whether [`cleartype_material`] makes windows opaque now.
+pub fn cleartype_solid() -> bool {
+    crate::settings::solid_cleartype() && crate::settings::solid_backdrop()
+}
+
+/// What an opaque popup paints behind its content: the colour Windows 11 uses for a flyout without transparency.
+pub fn cleartype_popup_fill(p: &Palette) -> Option<Hsla> {
+    cleartype_solid().then(|| if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) })
 }
 
 /// [`window_material`] for a MAIN window: on a Windows without materials it may still have Acrylic, the old blur behind it, when that
@@ -380,7 +417,36 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{glass_bar_wash, glass_washes};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes};
+
+    #[test]
+    fn light_explorer_look_keeps_bars_and_tabs_translucent_over_materials() {
+        for active in [false, true] {
+            let mut p = Palette::light();
+            apply_explorer_light(&mut p, active, true);
+            assert_eq!(p.titlebar_bg.a, 0.0, "active={active}");
+            assert_eq!(p.sidebar_bg.a, 0.0, "active={active}");
+            assert_eq!(p.address_bg.a, 0.0, "active={active}");
+            assert_eq!(p.toolbar_bg.a, 0.0, "active={active}");
+            assert!(p.content_bg.a < 1.0, "active={active}");
+            assert!(p.tab_active.a < 1.0, "active={active}");
+        }
+        // Solid / no materials: Explorer's opaque light colours stay
+        let mut solid_inactive = Palette::light();
+        apply_explorer_light(&mut solid_inactive, false, false);
+        assert_eq!(solid_inactive.titlebar_bg.a, 1.0);
+        assert_eq!(solid_inactive.address_bg.a, 1.0);
+        assert_eq!(solid_inactive.toolbar_bg.a, 1.0);
+        assert_eq!(solid_inactive.tab_active.a, 1.0);
+        assert_eq!(solid_inactive.sidebar_bg.a, 1.0);
+        assert_eq!(solid_inactive.content_bg.a, 1.0);
+
+        let mut solid_active = Palette::light();
+        apply_explorer_light(&mut solid_active, true, false);
+        assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
+        assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
+        assert_eq!(solid_active.address_bg.a, 1.0);
+    }
 
     #[test]
     fn a_run_of_selected_rows_has_long_pills_with_small_gaps_and_a_lone_row_its_short_one() {

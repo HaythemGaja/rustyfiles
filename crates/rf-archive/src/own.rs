@@ -79,6 +79,8 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
+    /// `Options::max_bytes`: the most all the writers may write.
+    max: u64,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -208,7 +210,10 @@ impl rarchive::Sink for DiskSink<'_> {
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => target = super::unique_path(&wanted, true),
+                // (every free name taken: the same one again would loop for ever, a private security report)
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && super::unique_path(&wanted, true) != target => {
+                    target = super::unique_path(&wanted, true)
+                }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(format!("Dosya oluşturulamadı: {}", target.display()))));
                 }
@@ -230,7 +235,10 @@ impl rarchive::Sink for DiskSink<'_> {
             return Err(self.fail(anyhow::Error::new(x).context(format!("Yazılamadı: {target}"))));
         }
         o.written += b.len() as u64;
-        self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed);
+        let done = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
+        if done > self.sh.max {
+            return Err(self.fail(crate::too_big()));
+        }
         Ok(())
     }
 
@@ -288,6 +296,7 @@ pub(crate) fn extract(
     let sh = Shared {
         dest,
         only,
+        max: crate::MAX_BYTES.with(|m| m.get()),
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),

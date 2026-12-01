@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -218,7 +218,7 @@ impl BulkRename {
 }
 
 /// Executes the swap-safe plan; returns one message per failure.
-fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
+pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
     let pid = std::process::id();
     let tmp = |i: usize| {
         let mut n = 0;
@@ -320,7 +320,7 @@ fn field(label: &'static str, input: &Entity<InputState>, p: &Palette) -> Div {
         .flex_1()
         .min_w_0()
         .child(div().text_xs().text_color(p.text_secondary).child(label))
-        .child(Input::new(input))
+        .child(crate::text_menu::input(input))
 }
 
 impl Render for BulkRename {

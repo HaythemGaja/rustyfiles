@@ -500,7 +500,26 @@ impl UpdateManager {
             let partial_file = delta_file.with_extension("partial");
 
             info!("Downloading delta package: '{}'", delta.FileName);
-            self.inner.source.download_release_entry(delta, &partial_file, None)?;
+            // rustyfiles: each delta's own download progress goes into the overall 0-70 (it was None, so a single delta showed 0%
+            // until it had arrived, minutes on a slow line: a Discord report, "stuck at 0% for ~10 minutes, then suddenly ready")
+            let count = update.DeltasToTarget.len().max(1) as f64;
+            let forward = progress.clone().map(|overall| {
+                let (tx, rx) = std::sync::mpsc::channel::<i16>();
+                let step = i as f64;
+                let t = std::thread::spawn(move || {
+                    for p in rx {
+                        let _ = overall.send(((step + p.clamp(0, 100) as f64 / 100.0) / count * 70.0) as i16);
+                    }
+                });
+                (tx, t)
+            });
+            let sub = forward.as_ref().map(|(tx, _)| tx.clone());
+            let downloaded = self.inner.source.download_release_entry(delta, &partial_file, sub);
+            if let Some((tx, t)) = forward {
+                drop(tx);
+                let _ = t.join();
+            }
+            downloaded?;
             self.verify_package_checksum(&partial_file, delta)?;
 
             fs::rename(&partial_file, &delta_file)?;

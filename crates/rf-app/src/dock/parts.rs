@@ -171,11 +171,6 @@ pub fn taskbar_warning() -> &'static str {
     t!("Windows'un hiçbir görev çubuğu ayarı değiştirilmez. Görev çubuğu, Dock durunca geri gelir. Dock beklenmedik biçimde ölürse küçük bir yardımcı program (rustyfiles-shellguard.exe) onu bir iki saniye içinde geri getirir; yardımcı çalışmıyorsa görev çubuğu hiç gizlenmez.")
 }
 
-/// The line under the switch while the parts' real path has not been run on a PC (the lead removes it once it has been).
-pub fn untried_line() -> &'static str {
-    t!("Henüz hiç çalıştırılmadı: bu özelliğin gerçek yolu bir bilgisayarda denenmedi, yalnızca sahte girdilerle sınandı.")
-}
-
 /// The line on the Masaüstü page: the desktop has no switch of its own.
 pub fn desktop_comes_with_the_dock() -> &'static str {
     t!("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Burada yalnızca masaüstünün kendi seçimleri vardır.")

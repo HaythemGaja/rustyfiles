@@ -34,7 +34,7 @@ const HOST_KEYS: &[&str] = &[
 pub fn register_host() {
     let (Some(exe), Some(data)) = (crate::addons::program(ID), data_dir()) else { return };
     let Some(dir) = exe.parent() else { return };
-    let downloads = dirs::download_dir().unwrap_or_else(|| data.clone());
+    let downloads = download_folder(&crate::settings::Settings::load()).unwrap_or_else(|| data.clone());
     let me = std::env::current_exe().ok();
     let host = json!({ "data": data, "downloads": downloads, "rustyfiles": me });
     let _ = std::fs::write(dir.join("host.json"), serde_json::to_vec_pretty(&host).unwrap_or_default());
@@ -53,6 +53,17 @@ pub fn register_host() {
             let _ = k.set_string("", manifest_path.to_string_lossy().as_ref());
         }
     }
+    // the add-on's own registration on top: Firefox's host, "Open with" for .torrent files and magnet links when nothing else takes
+    // them (HyperDownload issues 6 and 7); an older add-on knows only the browsers' part, the same as above
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--register");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
 }
 
 /// Before the add-on is removed: the browsers forget the host.
@@ -60,8 +71,27 @@ pub fn unregister_host() {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
         return;
     }
+    // the add-on's own entries first, while its program is still there (Firefox's host, "Open with", the magnet handler it set)
+    if let Some(exe) = crate::addons::program(ID) {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--unregister");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            // (a few registry writes: it is done long before this, and a stuck one must not hold the removal)
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
     for key in HOST_KEYS {
-        if let Ok(k) = windows_registry::CURRENT_USER.open(key) {
+        // (opened for writing: `open` alone gives a read-only key, and removing under it failed quietly)
+        if let Ok(k) = windows_registry::CURRENT_USER.options().read().write().open(key) {
             let _ = k.remove_tree(HOST_NAME);
         }
     }
@@ -69,8 +99,17 @@ pub fn unregister_host() {
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
 pub fn follow(gid: String, cx: &mut gpui_kit::App) {
-    let dir = dirs::download_dir().unwrap_or_default();
+    let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
     download_source(Source::Follow(gid), dir, cx)
+}
+
+/// Where the browsers' downloads go: the folder chosen in Settings › Add-ons, else the Downloads folder.
+pub fn download_folder(s: &crate::settings::Settings) -> Option<PathBuf> {
+    let chosen = s.hd_downloads.trim();
+    if !chosen.is_empty() {
+        return Some(PathBuf::from(chosen));
+    }
+    dirs::download_dir()
 }
 
 /// Where the add-on keeps its lists, its torrent session and `rpc.json`.
@@ -163,7 +202,7 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     register_host();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::remove_file(dir.join("rpc.json"));
-    let downloads = dirs::download_dir().unwrap_or_else(|| dir.clone());
+    let downloads = download_folder(&crate::settings::Settings::load()).unwrap_or_else(|| dir.clone());
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("serve").arg("--data").arg(&dir).arg("--downloads").arg(&downloads);
     #[cfg(windows)]

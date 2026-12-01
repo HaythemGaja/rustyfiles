@@ -514,6 +514,12 @@ beta on the same core, and Linux comes after it. Bug reports and pull requests a
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), in the File manager section
 - [Scoop](https://scoop.sh), from its own bucket (see [Install](#install))
 
+## Supporters
+
+rustyfiles is free and stays free. These people support its work on [GitHub Sponsors](https://github.com/sponsors/gelenmedya) and [Buy Me a Coffee](https://buymeacoffee.com/ozerguzel). Thank you!
+
+- [mul0095](https://github.com/mul0095)
+
 ## Thanks
 
 rustyfiles stands on other people's work, and borrowed a lot of ideas along the way.
@@ -538,6 +544,21 @@ Built with [windows-rs](https://github.com/microsoft/windows-rs), [Velopack](htt
 [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) by Atelier Triay,
 [Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans) and
 [Doto](https://fonts.google.com/specimen/Doto).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Only files built from this repository by its GitHub Actions release workflow are signed, and every release is approved by hand before it
+is signed. Programs that come from other projects and ship alongside rustyfiles are not signed by us.
+
+- Committers and reviewers: [gelenmedya](https://github.com/gelenmedya). Pull requests from other contributors are reviewed by them
+  before they are merged.
+- Approvers: [gelenmedya](https://github.com/gelenmedya).
+
+Privacy: rustyfiles has no telemetry. This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it. The connections it can make, and how to turn each off, are listed in
+the [privacy policy](PRIVACY.md).
 
 ## License
 

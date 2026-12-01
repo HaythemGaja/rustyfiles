@@ -9,8 +9,11 @@
 //! i-th of them, usually as a stream that is read while the source fetches. Explorer pastes them; this module does the same.
 //!
 //! WHAT IS WRITTEN. Each item goes under the folder pasted into, at its relative path ("folder\sub\file.txt" makes the folders).
-//! NOTHING IS EVER OVERWRITTEN: a top-level name that is already there gets " (2)" (or the next free number) and everything under
-//! it follows; a file is made with "create new", so one that appeared meanwhile is left alone too. A name is the SOURCE's word and
+//! A top-level name that is already there is handled as the user chose ([`Clash`], asked as Explorer asks, issue 673: files copied
+//! in a Remote Desktop window pasted as "test (2).txt" where Explorer asks to replace): it gets " (2)" (or the next free number) and
+//! everything under it follows, or it is left out, or what is there is replaced. A file replaced is written beside the old one first
+//! and put in its place only once it is whole. Otherwise a file is made with "create new", so one that appeared meanwhile is left
+//! alone. A name is the SOURCE's word and
 //! is not trusted: a drive, a root, ".." or a character a file name cannot have never reach the disk ([`safe_rel`]). A file that
 //! was not read to its end (the source failed, the user cancelled) is removed, not left half written. One item that cannot be
 //! read does not stop the others: the result says how many failed and why the first did.
@@ -107,6 +110,17 @@ pub fn safe_rel(name: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+/// What happens to a top-level name of the paste that is already in the folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clash {
+    /// It gets the next free number: " (2)".
+    KeepBoth,
+    /// It is left out, with everything under it.
+    Skip,
+    /// What is there is replaced (a folder is written into, its files of the same names replaced).
+    Replace,
+}
+
 /// One item with the place it goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
@@ -116,6 +130,8 @@ pub struct Planned {
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<u64>,
+    /// A file that is there may be replaced ([`Clash::Replace`]).
+    pub replace: bool,
 }
 
 fn free_name(name: &str, folder: bool, dest: &Path, taken: &dyn Fn(&Path) -> bool, used: &HashSet<String>) -> String {
@@ -134,8 +150,14 @@ fn free_name(name: &str, folder: bool, dest: &Path, taken: &dyn Fn(&Path) -> boo
 /// the disk. A folder of the source keeps what is under it together (one name for all its items); two FILES of the same name in
 /// one list (a mail's two attachments) are two files.
 pub fn plan(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool) -> (Vec<Planned>, Vec<PathBuf>) {
-    // the source's top folder (lower case) -> the name it gets; and every top-level name given out in this paste (lower case)
-    let mut folders: HashMap<String, String> = HashMap::new();
+    plan_with(items, dest, taken, Clash::KeepBoth)
+}
+
+/// [`plan`] with what to do about a top-level name that is there already.
+pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, clash: Clash) -> (Vec<Planned>, Vec<PathBuf>) {
+    // the source's top folder (lower case) -> the name it gets (None: left out); and every top-level name given out in this paste
+    // (lower case)
+    let mut folders: HashMap<String, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let (mut out, mut tops) = (Vec::new(), Vec::new());
     for (index, item) in items.iter().enumerate() {
@@ -144,18 +166,45 @@ pub fn plan(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool) -> (Vec<
         let first = parts[0].clone();
         let folder = item.is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
-        parts[0] = known.unwrap_or_else(|| {
-            let name = free_name(&first, folder, dest, taken, &used);
+        let name = known.unwrap_or_else(|| {
+            let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
+            let name = match clash {
+                Clash::Skip if there => None,
+                Clash::Replace => Some(first.clone()),
+                _ => Some(free_name(&first, folder, dest, taken, &used)),
+            };
             if folder {
                 folders.insert(first.to_lowercase(), name.clone());
             }
-            used.insert(name.to_lowercase());
-            tops.push(dest.join(&name));
+            if let Some(n) = &name
+                && used.insert(n.to_lowercase())
+            {
+                tops.push(dest.join(n));
+            }
             name
         });
-        out.push(Planned { index, path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)), is_dir: item.is_dir, size: item.size, modified: item.modified });
+        let Some(name) = name else { continue };
+        parts[0] = name;
+        out.push(Planned {
+            index,
+            path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)),
+            is_dir: item.is_dir,
+            size: item.size,
+            modified: item.modified,
+            replace: clash == Clash::Replace,
+        });
     }
     (out, tops)
+}
+
+/// The top-level names of a paste that are already in `dest` (each once, as the source spells them).
+pub fn clashes(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter_map(|i| safe_rel(&i.name)?.iter().next().map(|p| p.to_string_lossy().into_owned()))
+        .filter(|first| seen.insert(first.to_lowercase()) && taken(&dest.join(first)))
+        .collect()
 }
 
 /// A FILETIME as a time of the standard library; `None` for a time before 1970.
@@ -267,13 +316,22 @@ fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File
 
 /// Writes the data object's virtual files under `dest`. See the module docs for what is written and what never is.
 pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
+    write_all_with(data, dest, Clash::KeepBoth, progress, cancel)
+}
+
+/// [`write_all`] with what to do about names that are there already.
+pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
     let (group, contents) = formats();
     let list = ask(data, group, -1, TYMED_HGLOBAL.0 as u32).context("the source's list of files")?;
     anyhow::ensure!(list.0.tymed == TYMED_HGLOBAL.0 as u32, "the source's list of files came in a form that is not read here");
     // SAFETY: the medium says its union holds a global block
     let items = parse_group(&unsafe { global_bytes(list.0.u.hGlobal, None) });
     drop(list);
-    let (planned, arrived) = plan(&items, dest, &|p| p.symlink_metadata().is_ok());
+    let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
+    // (everything left out as the user asked: nothing to do, and nothing went wrong)
+    if planned.is_empty() && clash == Clash::Skip {
+        return Ok(Pasted::default());
+    }
     anyhow::ensure!(!planned.is_empty(), "the source lists no file that can be written");
     let total: u64 = planned.iter().filter(|p| !p.is_dir).filter_map(|p| p.size).sum();
     let files = planned.iter().filter(|p| !p.is_dir).count();
@@ -296,7 +354,11 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
         }
         let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         progress(Progress { bytes: (done, total), files: (finished, files), current: Some(&name) });
-        // "create new": a file that is there (it appeared since the plan, or the source lists one path twice) is not touched
+        // "create new": a file that is there (it appeared since the plan, or the source lists one path twice) is not touched. One to
+        // replace: written beside it, put in its place once whole (`target`), so a failed read leaves the old file as it was.
+        let replacing = p.replace && p.path.is_file();
+        let target = p.path.clone();
+        let p = &Planned { path: if replacing { part_path(&p.path) } else { p.path.clone() }, ..p.clone() };
         let made = p.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&p.path));
         let mut file = match made {
             Ok(f) => f,
@@ -314,6 +376,12 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
             Ok(true) => {
                 if let Some(t) = p.modified.and_then(system_time) {
                     let _ = file.set_modified(t);
+                }
+                drop(file);
+                if replacing && let Err(e) = std::fs::rename(&p.path, &target) {
+                    let _ = std::fs::remove_file(&p.path);
+                    fail(&mut out, p, e.to_string());
+                    continue;
                 }
                 finished += 1;
             }
@@ -338,9 +406,37 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
     Ok(out)
 }
 
+/// The file a replacing write goes to first: beside the one it replaces, a name no one else uses.
+fn part_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.{}.rfpart", std::process::id()))
+}
+
+/// The top-level names of the clipboard's virtual files that are already in `dest` (what to ask about before a paste). Same thread
+/// rules as [`paste_clipboard`].
+pub fn clipboard_clashes(dest: &Path) -> anyhow::Result<Vec<String>> {
+    struct Ole(bool);
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { OleUninitialize() }
+            }
+        }
+    }
+    let _ole = Ole(unsafe { OleInitialize(None) }.is_ok());
+    let data = unsafe { OleGetClipboard() }.context("the clipboard's data object")?;
+    let items = listed(&data).unwrap_or_default();
+    Ok(clashes(&items, dest, &|p| p.symlink_metadata().is_ok()))
+}
+
 /// Pastes the clipboard's virtual files under `dest`. On a thread of the caller's that is an STA or has no COM yet (see the module
 /// docs); it blocks while the source fetches.
 pub fn paste_clipboard(dest: &Path, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
+    paste_clipboard_with(dest, Clash::KeepBoth, progress, cancel)
+}
+
+/// [`paste_clipboard`] with what to do about names that are there already.
+pub fn paste_clipboard_with(dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
     /// OLE on this thread for as long as the data object is used (declared before it, so it goes after it).
     struct Ole(bool);
     impl Drop for Ole {
@@ -352,7 +448,7 @@ pub fn paste_clipboard(dest: &Path, progress: &mut dyn FnMut(Progress), cancel: 
     }
     let _ole = Ole(unsafe { OleInitialize(None) }.is_ok());
     let data = unsafe { OleGetClipboard() }.context("the clipboard's data object")?;
-    write_all(&data, dest, progress, cancel)
+    write_all_with(&data, dest, clash, progress, cancel)
 }
 
 // ------------------------------------------------------------------ drops
@@ -433,6 +529,80 @@ pub fn drag_paths_under(data: &IDataObject, fetch: bool, root: &Path) -> Option<
     }
 }
 
+// WHY (issue 590): Nitro PDF drags pages as PDF files it makes in %TEMP% and takes away again once the drag is over (one page
+// was kept, two or more were not). The copy of dropped files runs after the drop has returned, and then they were gone: "The system
+// cannot find the file specified". At the drop (the GPUI fork's `dnd_hint::set_drop_keeper`, while the source still waits) such
+// files get a second name of ours, a hard link in the drops' folder on the same volume: instant whatever their size, no copy of the
+// data, and the data stays when the source removes its own name. Only drags from other programs (one of ours may be a move inside
+// %TEMP%, which a link would turn into a copy) and only items in the temporary folder (where programs make such files).
+
+/// At most this many files and folders are linked for one dropped folder; a bigger one is dropped as it is.
+const KEEP_MAX_ENTRIES: u32 = 20_000;
+
+/// The paths a drop goes on with: an item of another program's in the temporary folder is given a hard-linked copy of its own in the
+/// drops' folder, which the source cannot take away. Anything else, and anything that cannot be linked, is left as it was.
+pub fn keep_dropped(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if crate::dnd::our_drag_running() {
+        return paths;
+    }
+    keep_under(paths, &std::env::temp_dir(), &drops_root())
+}
+
+fn keep_under(paths: Vec<PathBuf>, temp: &Path, root: &Path) -> Vec<PathBuf> {
+    let lower = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let (temp_l, root_l) = (format!("{}\\", lower(temp)), format!("{}\\", lower(root)));
+    let inside = |p: &Path| {
+        let l = lower(p);
+        l.starts_with(&temp_l) && !l.starts_with(&root_l) && l != root_l.trim_end_matches('\\')
+    };
+    if !paths.iter().any(|p| inside(p)) {
+        return paths;
+    }
+    let dir = new_drop_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return paths;
+    }
+    sweep_old_drops(root, DROP_KEEP);
+    let kept: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| {
+            let Some(name) = p.file_name().filter(|_| inside(&p)) else { return p };
+            let to = dir.join(name);
+            let mut budget = KEEP_MAX_ENTRIES;
+            match link_tree(&p, &to, &mut budget) {
+                Ok(()) => to,
+                Err(e) => {
+                    log::info!("drop: {} is dropped as it is ({e})", p.display());
+                    let _ = std::fs::remove_dir_all(&to);
+                    let _ = std::fs::remove_file(&to);
+                    p
+                }
+            }
+        })
+        .collect();
+    let _ = std::fs::remove_dir(&dir);
+    kept
+}
+
+/// `to` made as a copy of `from` whose files are hard links to `from`'s (folders are made, their content linked one by one).
+fn link_tree(from: &Path, to: &Path, budget: &mut u32) -> std::io::Result<()> {
+    *budget = budget.checked_sub(1).ok_or_else(|| std::io::Error::other("too many items"))?;
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other("a link"));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            link_tree(&e.path(), &to.join(e.file_name()), budget)?;
+        }
+        Ok(())
+    } else {
+        std::fs::hard_link(from, to)
+    }
+}
+
 /// [`drag_paths_under`] the drops' folder, for the GPUI fork's drop target: `data` is the drag's `IDataObject`, borrowed.
 pub fn drag_paths(data: *mut c_void, fetch: bool) -> Option<Vec<PathBuf>> {
     use windows::core::Interface;
@@ -444,6 +614,39 @@ pub fn drag_paths(data: *mut c_void, fetch: bool) -> Option<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 590: a dropped file in the temporary folder is kept under a name of ours, and stays when the source takes it away.
+    #[test]
+    fn a_dropped_temp_file_is_kept_when_its_source_removes_it() {
+        let base = std::env::temp_dir().join(format!("rf-keep-{}", std::process::id()));
+        let (temp, root, elsewhere) = (base.join("temp"), base.join("temp").join("rustyfiles-drop"), base.join("elsewhere"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(temp.join("pages")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(temp.join("page 2.pdf"), b"two").unwrap();
+        std::fs::write(temp.join("pages").join("page 4.pdf"), b"four").unwrap();
+        std::fs::write(elsewhere.join("mine.txt"), b"mine").unwrap();
+        let ours = root.join("old").join("x.txt");
+        std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
+        std::fs::write(&ours, b"x").unwrap();
+
+        let given = vec![temp.join("page 2.pdf"), temp.join("pages"), elsewhere.join("mine.txt"), ours.clone()];
+        let kept = keep_under(given.clone(), &temp, &root);
+        // the temporary ones have new paths in the drops' folder, the others are as they were
+        assert!(kept[0].starts_with(&root) && kept[0].file_name() == given[0].file_name(), "{:?}", kept[0]);
+        assert!(kept[1].starts_with(&root) && kept[1].is_dir());
+        assert_eq!(kept[2], given[2]);
+        assert_eq!(kept[3], ours, "already ours");
+        // the source takes its files away: ours are still there, with the same content
+        std::fs::remove_file(&given[0]).unwrap();
+        std::fs::remove_dir_all(&given[1]).unwrap();
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"two");
+        assert_eq!(std::fs::read(kept[1].join("page 4.pdf")).unwrap(), b"four");
+        // nothing in the temporary folder: the very same list back, no folder made
+        let same = vec![elsewhere.join("mine.txt")];
+        assert_eq!(keep_under(same.clone(), &temp, &root), same);
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use std::mem::ManuallyDrop;
     use windows::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX, E_NOTIMPL, E_OUTOFMEMORY, OLE_E_ADVISENOTSUPPORTED, S_OK};
     use windows::Win32::System::Com::{IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM_0, STREAM_SEEK_END};
@@ -705,6 +908,42 @@ mod tests {
         assert_eq!(last, (5 + 2_500_000, 5 + 2_500_000 + 9, 3, 4));
         assert_eq!(names, ["not (2).txt", "büyük.bin", "boş.txt", "bozuk.dat"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue 673: what the user chose about a name that is there: left out (with what is under it), or replaced (a folder written
+    /// into); and the names to ask about.
+    #[test]
+    fn a_name_that_is_there_is_skipped_or_replaced_as_chosen() {
+        let item = |name: &str, dir: bool| Item { name: name.into(), is_dir: dir, size: None, modified: None };
+        let dest = Path::new(r"D:\hedef");
+        let on_disk = |p: &Path| [r"D:\hedef\test.txt", r"D:\hedef\Proje"].iter().any(|t| p == Path::new(t));
+        let items = [item("test.txt", false), item("new.txt", false), item("Proje", true), item(r"Proje\a.rs", false)];
+        assert_eq!(clashes(&items, dest, &on_disk), ["test.txt", "Proje"]);
+        let paths = |c: Clash| plan_with(&items, dest, &on_disk, c).0.iter().map(|p| p.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(paths(Clash::Skip), [r"D:\hedef\new.txt"]);
+        assert_eq!(paths(Clash::Replace), [r"D:\hedef\test.txt", r"D:\hedef\new.txt", r"D:\hedef\Proje", r"D:\hedef\Proje\a.rs"]);
+        assert!(plan_with(&items, dest, &on_disk, Clash::Replace).0.iter().all(|p| p.replace));
+        let (_, tops) = plan_with(&items, dest, &on_disk, Clash::Replace);
+        assert_eq!(tops.len(), 3, "each top once");
+    }
+
+    #[test]
+    fn a_replaced_file_gets_the_new_contents_and_no_part_file_is_left() {
+        let dir = scratch("replace");
+        std::fs::write(dir.join("test.txt"), b"old").unwrap();
+        let told: [Told; 1] = [("test.txt", Some(3), false, None)];
+        let data = source(&told, vec![Some(b"new".to_vec())], true);
+        let got = write_all_with(&data, &dir, Clash::Replace, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.failed, 0, "{:?}", got.first_error);
+        assert_eq!(std::fs::read(dir.join("test.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing beside it");
+        // left out: the old one stays, nothing is written
+        std::fs::write(dir.join("test.txt"), b"old").unwrap();
+        let data = source(&told, vec![Some(b"new".to_vec())], true);
+        let got = write_all_with(&data, &dir, Clash::Skip, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(got.arrived.is_empty());
+        assert_eq!(std::fs::read(dir.join("test.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

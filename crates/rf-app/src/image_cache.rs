@@ -391,7 +391,10 @@ impl ImageCache {
         } else if e.is_dir() {
             key_of(&[&"dir", &size])
         } else if unique {
-            key_of(&[&"path", &dir, &&*e.name, &size])
+            // (with the file's time and F5's count: a shortcut given another icon kept the old picture through a refresh, issue 564;
+            // changing the icon rewrites the .lnk, and F5 asks every such picture again)
+            let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+            key_of(&[&"path", &dir, &&*e.name, &e.modified_ms, &size, &generation])
         } else {
             key_of(&[&"ext", &&*e.ext, &size])
         };
@@ -770,6 +773,28 @@ impl ImageCache {
         );
         self.evict_over_budget();
         self.release_evicted(cx);
+        r
+    }
+
+    /// Settings › "Windows' icons while pictures load". Windows' own icon for what `e` is, at `size`: a plain folder's, or a file
+    /// type's, is one picture for all of them (made once, then at hand); a program's, a shortcut's or a customised folder's is its own.
+    /// What a tile shows until its own picture comes, and the preview pane for what has none.
+    pub fn windows_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key_size = (size, None::<u32>);
+        let own = shell_own_picture(e);
+        let key = if own {
+            key_of(&[&"winIconOwn", &dir, &&*e.name, &e.modified_ms, &e.attrs, &key_size])
+        } else if e.is_dir() {
+            key_of(&[&"winIconDir", &key_size])
+        } else {
+            key_of(&[&"winIconExt", &&*e.ext, &key_size])
+        };
+        let path = dir.join(&*e.name);
+        let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), own);
+        if own {
+            self.evict_over_budget();
+            self.release_evicted(cx);
+        }
         r
     }
 

@@ -1092,6 +1092,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                 d.fullscreen = hidden_for_fullscreen(on, d.peek_until, Instant::now());
             }
             apply_visibility(MonId::HOME, cx);
+            look_for_fullscreen(cx);
         }
         SystemEvent::ShellChanged(mode) => crate::shell::live::on_shell_changed(mode, cx),
         SystemEvent::TimeChanged => {
@@ -1192,7 +1193,7 @@ fn panel_is_hit(panel_on: MonId, home_moved: bool, moved: &[MonId]) -> bool {
 fn open_dock(d: &monitors::Display, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let id = MonId(host.next_id);
-    let lines = rf_win::dock::clock::system_lines();
+    let lines = rf_win::dock::clock::system_lines(super::right::clock_seconds_on(cx));
     let widths = Widths { left: plan::left_width_secondary(Search::Field), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width_secondary(plan::clock_width(&lines), true) };
     let mut dock = Dock {
         id,
@@ -1205,7 +1206,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         widths,
         geo: None,
         content: Content { primary: false, search: Search::Field, bell: true },
-        fullscreen: false,
+        fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
         peek_until: None,
         tucked: false,
         inside_at: None,
@@ -1560,8 +1561,7 @@ fn end_peek(id: MonId, cx: &mut App) {
         return;
     }
     d.peek_until = None;
-    let fg = rf_win::dock::fullscreen::foreground();
-    let on = rf_win::dock::fullscreen::is_fullscreen(fg.as_ref(), d.monitor.rect);
+    let on = rf_win::dock::fullscreen::on_monitor(d.monitor.rect);
     if on != d.fullscreen {
         d.fullscreen = on;
         apply_visibility(id, cx);
@@ -1574,11 +1574,9 @@ fn look_for_fullscreen(cx: &mut App) -> bool {
     if !host.has_secondary() {
         return true;
     }
-    // (one read of the window in front serves every monitor)
-    let fg = rf_win::dock::fullscreen::foreground();
     let now = Instant::now();
     let verdicts: Vec<(MonId, bool)> =
-        host.docks.iter().filter(|d| !d.id.is_home()).map(|d| (d.id, hidden_for_fullscreen(rf_win::dock::fullscreen::is_fullscreen(fg.as_ref(), d.monitor.rect), d.peek_until, now))).collect();
+        host.docks.iter().filter(|d| !d.id.is_home()).map(|d| (d.id, hidden_for_fullscreen(rf_win::dock::fullscreen::on_monitor(d.monitor.rect), d.peek_until, now))).collect();
     let mut changed = Vec::new();
     if let Some(h) = host_mut(cx) {
         for (id, on) in verdicts {
@@ -1744,6 +1742,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         for right in right_islands(cx) {
             right.update(cx, |v, cx| v.drives_changed(cx));
         }
+    }
+    // the clock's seconds (each island looks at the setting itself and does nothing when it is as before)
+    for right in right_islands(cx) {
+        right.update(cx, |v, cx| v.clock_setting_changed(cx));
     }
     // The parts follow the one dock switch and their own values (`parts.rs`). The same order as at start-up, and its mirror on the way
     // out: Explorer's taskbar is hidden LAST (after the tray window and the keyboard hook that make up for it exist) and given back
@@ -1946,7 +1948,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let env = Env::read_sized(scale, size);
     cx.set_global(env);
 
-    let lines = rf_win::dock::clock::system_lines();
+    let lines = rf_win::dock::clock::system_lines(super::right::clock_seconds_on(cx));
     let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
     let geo = geo_for(&monitor, area, widths, size, prefs.side_tall);
 
