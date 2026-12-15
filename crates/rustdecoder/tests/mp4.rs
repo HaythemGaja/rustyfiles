@@ -119,7 +119,7 @@ fn camera_file() {
             Codec::H264 { .. } => "h264".to_string(),
             Codec::Hevc { .. } => "hevc".to_string(),
             Codec::Aac { .. } => "aac".to_string(),
-            Codec::Pcm { bits, float, big_endian } => format!("pcm {bits}{} {}", if *float { "f" } else { "" }, if *big_endian { "be" } else { "le" }),
+            Codec::Pcm { bits, float, big_endian, .. } => format!("pcm {bits}{} {}", if *float { "f" } else { "" }, if *big_endian { "be" } else { "le" }),
             Codec::Vp9 { .. } => "vp9".to_string(),
             Codec::Av1 { .. } => "av1".to_string(),
             Codec::Opus { .. } => "opus".to_string(),

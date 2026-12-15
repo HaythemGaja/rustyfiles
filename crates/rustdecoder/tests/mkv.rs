@@ -76,7 +76,7 @@ fn is_aac(c: &Codec) -> bool {
     matches!(c, Codec::Aac { .. })
 }
 fn is_pcm(c: &Codec) -> bool {
-    matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: false })
+    matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: false, unsigned: false })
 }
 fn is_opus(c: &Codec) -> bool {
     matches!(c, Codec::Opus { .. })
@@ -241,7 +241,7 @@ fn lacing_block_groups_and_unknown_sizes() {
     assert_eq!(m.timescale, 1000);
     assert_eq!(m.duration, 10_000);
     let a = m.audio().unwrap();
-    assert!(matches!(a.codec, Codec::Pcm { bits: 16, float: false, big_endian: false }));
+    assert!(matches!(a.codec, Codec::Pcm { bits: 16, float: false, big_endian: false, unsigned: false }));
     assert_eq!((a.sample_rate, a.channels), (48000, 1));
     let got: Vec<(i64, u32)> = a.samples.iter().map(|s| (s.pts, s.size)).collect();
     assert_eq!(got, want);

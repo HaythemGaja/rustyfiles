@@ -190,7 +190,8 @@ pub enum Codec {
     /// Uncompressed audio. MXF's AES3 elements (4-byte header, 32-bit subframes) are a
     /// `Pcm { float: false, big_endian: false }` track whose fourcc is [`AES3`]: `Track::read_sample`
     /// returns them as plain interleaved PCM of `bits` per sample.
-    Pcm { bits: u16, float: bool, big_endian: bool },
+    /// `unsigned`: 8-bit WAV/AVI PCM (and lpcm without the signed flag) is unsigned.
+    Pcm { bits: u16, float: bool, big_endian: bool, unsigned: bool },
     /// Anything else, by its sample entry's four letters.
     Other,
 }
@@ -891,17 +892,17 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 }),
                 b"ac-3" => Codec::Ac3 { config: child(&kids, b"dac3").unwrap_or_default().to_vec() },
                 b"ec-3" => Codec::Eac3 { config: child(&kids, b"dec3").unwrap_or_default().to_vec() },
-                b"twos" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: true },
-                b"sowt" => Codec::Pcm { bits: 16, float: false, big_endian: false },
-                b"in24" => Codec::Pcm { bits: 24, float: false, big_endian: !little_endian(&kids) },
-                b"in32" => Codec::Pcm { bits: 32, float: false, big_endian: !little_endian(&kids) },
-                b"fl32" => Codec::Pcm { bits: 32, float: true, big_endian: !little_endian(&kids) },
-                b"fl64" => Codec::Pcm { bits: 64, float: true, big_endian: !little_endian(&kids) },
+                b"twos" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: true, unsigned: false },
+                b"sowt" => Codec::Pcm { bits: 16, float: false, big_endian: false, unsigned: false },
+                b"in24" => Codec::Pcm { bits: 24, float: false, big_endian: !little_endian(&kids), unsigned: false },
+                b"in32" => Codec::Pcm { bits: 32, float: false, big_endian: !little_endian(&kids), unsigned: false },
+                b"fl32" => Codec::Pcm { bits: 32, float: true, big_endian: !little_endian(&kids), unsigned: false },
+                b"fl64" => Codec::Pcm { bits: 64, float: true, big_endian: !little_endian(&kids), unsigned: false },
                 // QuickTime LPCM: flags 1 = float, 2 = big endian
-                b"lpcm" => Codec::Pcm { bits, float: lpcm_flags & 1 != 0, big_endian: lpcm_flags & 2 != 0 },
+                b"lpcm" => Codec::Pcm { bits, float: lpcm_flags & 1 != 0, big_endian: lpcm_flags & 2 != 0, unsigned: bits == 8 && lpcm_flags & 4 == 0 },
                 b"ipcm" | b"fpcm" => {
                     let le = child(&kids, b"pcmC").and_then(|p| p.get(4)).is_some_and(|f| f & 1 != 0);
-                    Codec::Pcm { bits, float: &fourcc == b"fpcm", big_endian: !le }
+                    Codec::Pcm { bits, float: &fourcc == b"fpcm", big_endian: !le, unsigned: false }
                 }
                 _ => Codec::Other,
             };

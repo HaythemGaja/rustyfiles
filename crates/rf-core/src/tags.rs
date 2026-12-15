@@ -64,8 +64,8 @@ impl TagStore {
 
     /// Creates a tag; returns its id.
     pub fn add(&mut self, name: &str, color: u32) -> u32 {
-        let id = self.next_id.max(self.defs.iter().map(|d| d.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+        let id = self.next_id.max(self.defs.iter().map(|d| d.id.saturating_add(1)).max().unwrap_or(1));
+        self.next_id = id.saturating_add(1);
         self.defs.push(TagDef { id, name: name.trim().to_string(), color });
         id
     }
@@ -128,22 +128,37 @@ impl TagStore {
     /// its tag column will show. `dir` in any letter case, with or without a trailing separator.
     pub fn tagged_in(&self, dir: &Path) -> impl Iterator<Item = &Tagged> + '_ {
         let mut prefix = key(dir);
-        if !prefix.ends_with('\\') {
-            prefix.push('\\');
+        // the separator the paths use: '\\' on Windows, '/' on Unix-style paths
+        let sep = if prefix.contains('\\') { '\\' } else { '/' };
+        if !prefix.ends_with(sep) {
+            prefix.push(sep);
         }
         let n = prefix.len();
-        self.items.range(prefix.clone()..).take_while(move |(k, _)| k.starts_with(&prefix)).filter(move |(k, _)| !k[n..].contains('\\')).map(|(_, v)| v)
+        self.items.range(prefix.clone()..).take_while(move |(k, _)| k.starts_with(&prefix)).filter(move |(k, _)| !k[n..].contains(sep)).map(|(_, v)| v)
     }
 
     pub fn paths_with(&self, id: u32) -> Vec<PathBuf> {
         self.items.values().filter(|v| v.tags.contains(&id)).map(|v| v.path.clone()).collect()
     }
 
-    /// Keep tags when a file is renamed/moved inside the app.
+    /// Keep tags when a file is renamed/moved inside the app. When the target already carries
+    /// tags they are kept and the moving file's join them, instead of being silently dropped.
     pub fn moved(&mut self, from: &Path, to: &Path) {
-        if let Some(mut v) = self.items.remove(&key(from)) {
-            v.path = to.to_path_buf();
-            self.items.insert(key(to), v);
+        let Some(mut v) = self.items.remove(&key(from)) else { return };
+        match self.items.entry(key(to)) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let dst = e.get_mut();
+                for t in v.tags {
+                    if !dst.tags.contains(&t) {
+                        dst.tags.push(t);
+                    }
+                }
+                dst.path = to.to_path_buf();
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                v.path = to.to_path_buf();
+                e.insert(v);
+            }
         }
     }
 
@@ -203,6 +218,14 @@ mod tests {
     }
 
     #[test]
+    fn adding_after_a_max_id_does_not_panic() {
+        // (EMBER fix) a definition with id u32::MAX (hand-edited file) overflowed `add`'s `id + 1`
+        let mut s = TagStore::default();
+        s.defs[0].id = u32::MAX;
+        let _ = s.add("Yeni", 0);
+    }
+
+    #[test]
     fn toggle_and_query() {
         let mut s = TagStore::default();
         let a = PathBuf::from(r"C:\A.txt");
@@ -220,6 +243,30 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: TagStore = serde_json::from_str(&json).unwrap();
         assert_eq!(back.defs.len(), 7);
+    }
+
+    #[test]
+    fn moving_onto_a_tagged_path_keeps_both_paths_tags() {
+        // (EMBER fix) a move whose target already carries tags must not silently drop them
+        let mut s = TagStore::default();
+        let a = PathBuf::from(r"C:\a.txt");
+        let b = PathBuf::from(r"C:\b.txt");
+        s.toggle(&[a.clone()], 1);
+        s.toggle(&[b.clone()], 2);
+        s.moved(&a, &b);
+        let got: Vec<u32> = { let mut t = s.tags_of(&b).to_vec(); t.sort_unstable(); t };
+        assert_eq!(got, [1, 2], "the moving file's tags join the target's, neither is dropped");
+        assert!(s.tags_of(&a).is_empty(), "the old path is gone");
+    }
+
+    #[test]
+    fn tagged_in_works_with_forward_slash_paths() {
+        // (EMBER fix) on Unix-style paths the separator is '/', not '\\'
+        let mut s = TagStore::default();
+        s.toggle(&[PathBuf::from("/work/a.txt"), PathBuf::from("/work/sub/deep.txt"), PathBuf::from("/workshop/b.txt")], 1);
+        let names: Vec<String> = s.tagged_in(Path::new("/work")).map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.txt"]);
+        assert_eq!(s.tagged_in(Path::new("/work/")).count(), 1, "a trailing separator changes nothing");
     }
 
     #[test]

@@ -163,6 +163,9 @@ fn glob(p: &[char], s: &[char]) -> bool {
 }
 
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true; // `windows(0)` would panic in the ASCII path below
+    }
     if needle.is_ascii() && haystack.is_ascii() {
         let n = needle.as_bytes();
         haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
@@ -193,6 +196,8 @@ mod fold_tests {
         assert!(contains_ignore_case("IMG_001.jpg", "ımg"));
         assert!(contains_ignore_case("Şeker.txt", "şek"));
         assert!(!contains_ignore_case("Şeker.txt", "sek"));
+        // (EMBER fix) an empty needle matches everywhere and must not panic in the ASCII path
+        assert!(contains_ignore_case("abc", "") && contains_ignore_case("", ""));
     }
 }
 

@@ -1090,7 +1090,7 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                 if let Some((rate, ch, bits)) = e.lpcm {
                     t.kind = Kind::Audio;
                     t.fourcc = *b"lpcm";
-                    t.codec = Codec::Pcm { bits, float: false, big_endian: true };
+                    t.codec = Codec::Pcm { bits, float: false, big_endian: true, unsigned: false };
                     t.timescale = rate;
                     t.sample_rate = rate;
                     t.channels = ch;

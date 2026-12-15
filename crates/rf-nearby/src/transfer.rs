@@ -116,7 +116,7 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     if !answer.accept {
         bail!("{}", answer.reason.unwrap_or_else(|| "the device declined".into()));
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total: u64 = items.iter().map(|i| i.size).fold(0u64, |a, s| a.saturating_add(s));
     let resumed = answer.resume.iter().sum::<u64>().min(total);
     let done = Arc::new(AtomicU64::new(resumed));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
@@ -252,7 +252,8 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming) -> anyhow::R
     let conn = incoming.await?;
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
     let (mut ctl_send, mut ctl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
-    let hello: Hello = proto::read_frame(&mut ctl_recv).await?;
+    // a peer that opens the stream and sends nothing must not hold this task: bounded like the accept above
+    let hello: Hello = tokio::time::timeout(Duration::from_secs(10), proto::read_frame(&mut ctl_recv)).await.map_err(|_| anyhow!("the hello took too long"))??;
     if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
         conn.close(1u32.into(), b"bad hello");
         bail!("a peer sent a hello that does not match its certificate");
@@ -284,6 +285,16 @@ impl std::fmt::Display for Declined {
 }
 impl std::error::Error for Declined {}
 
+/// Sends a refusal and finishes the stream, giving the frame a moment to reach the
+/// peer before the connection goes away with this task (an unfinished stream's buffered
+/// bytes can be dropped with the reset).
+async fn send_decline(ctl_send: &mut quinn::SendStream, conn: &quinn::Connection, answer: &Answer) -> anyhow::Result<()> {
+    proto::write_frame(ctl_send, answer).await?;
+    let _ = ctl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive(
     inner: &Arc<Inner>,
@@ -297,12 +308,21 @@ async fn receive(
 ) -> anyhow::Result<Vec<String>> {
     let decline = |reason: &str| Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
     if items.iter().any(|i| proto::safe_parts(&i.path).is_none()) {
-        proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
+        send_decline(ctl_send, conn, &decline("a file name is not allowed")).await?;
         return Err(Declined.into());
     }
+    // claimed sizes are attacker-controlled text: a total past u64 (four sizes of 2^62 in a
+    // few bytes of JSON) must be declined, never summed (overflow panics in dev builds)
+    let total_bytes: u64 = match items.iter().try_fold(0u64, |a, i| a.checked_add(i.size)) {
+        Some(t) => t,
+        None => {
+            send_decline(ctl_send, conn, &decline("the offer is too large")).await?;
+            return Err(Declined.into());
+        }
+    };
     let trusted = inner.trusts(fp);
     if inner.visibility() == Visibility::Trusted && !trusted {
-        proto::write_frame(ctl_send, &decline("the device only takes files from its trusted devices")).await?;
+        send_decline(ctl_send, conn, &decline("the device only takes files from its trusted devices")).await?;
         return Err(Declined.into());
     }
     // the destination: a trusted device's files go straight to the inbox when the app says so; everything else is asked
@@ -323,7 +343,7 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes,
         };
         inner.listener.receiving(offer);
         Some(PathBuf::from(&inner.cfg.inbox))
@@ -337,10 +357,10 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes,
         };
         if !inner.begin_asking(&hello.id) {
-            proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
+            send_decline(ctl_send, conn, &decline("the device is busy with other offers")).await?;
             return Err(Declined.into());
         }
         let rx = inner.ask(offer);
@@ -349,7 +369,7 @@ async fn receive(
         answer
     };
     let Some(dest) = dest else {
-        proto::write_frame(ctl_send, &decline("declined")).await?;
+        send_decline(ctl_send, conn, &decline("declined")).await?;
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
@@ -364,20 +384,27 @@ async fn receive(
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
     let started = std::time::Instant::now();
 
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total: u64 = total_bytes;
     let done = Arc::new(AtomicU64::new(resume.iter().sum()));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
     let stages = Arc::new(stages);
+    // exactly one stream per file item: a second stream for the same index (or one for a
+    // folder/link item) raced the writer on one staging file and could pass the hash check
+    let streamed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<usize>::new()));
     let mut tasks = Vec::new();
     for _ in 0..files {
-        let mut stream = conn.accept_uni().await?;
-        let (stages, done) = (stages.clone(), done.clone());
+        // bounded waits: a peer that accepts and then stalls must not hold the transfer forever
+        let mut stream = tokio::time::timeout(Duration::from_secs(120), conn.accept_uni()).await.map_err(|_| anyhow!("the files did not arrive"))??;
+        let (stages, done, streamed) = (stages.clone(), done.clone(), streamed.clone());
         let sizes: Vec<u64> = items.iter().map(|i| i.size).collect();
+        let is_file: Vec<bool> = items.iter().map(|i| i.is_file()).collect();
         tasks.push(tokio::spawn(async move {
-            let header: FileHeader = proto::read_frame(&mut stream).await?;
+            let header: FileHeader = tokio::time::timeout(Duration::from_secs(120), proto::read_frame(&mut stream)).await.map_err(|_| anyhow!("a file header did not arrive"))??;
             let index = header.index as usize;
             let stage = stages.get(index).ok_or_else(|| anyhow!("no item {index}"))?;
+            anyhow::ensure!(is_file[index], "a stream for an item that is not a file");
+            anyhow::ensure!(streamed.lock().unwrap().insert(index), "two streams for one file");
             anyhow::ensure!(header.offset <= sizes[index], "offset past the end");
             if let Some(dir) = stage.parent() {
                 tokio::fs::create_dir_all(dir).await?;
@@ -435,7 +462,7 @@ async fn receive(
         got_hashes.insert(index, hash);
     }
     ticker.store(true, Ordering::Relaxed);
-    let Done { hashes } = proto::read_frame(ctl_recv).await?;
+    let Done { hashes } = tokio::time::timeout(Duration::from_secs(120), proto::read_frame(ctl_recv)).await.map_err(|_| anyhow!("the sender did not finish"))??;
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
     for (index, item) in items.iter().enumerate() {
@@ -447,9 +474,13 @@ async fn receive(
         if !item.is_file() {
             continue;
         }
+        // the hash covers what arrived, so it cannot catch a short stream: the staged
+        // file must also be exactly the offered size, and a stream must have arrived
+        // (a missing entry used to compare equal to a missing hash)
         let want = hashes.get(index).cloned().unwrap_or_default();
-        let got = got_hashes.get(&index).cloned().unwrap_or_default();
-        if got != want {
+        let got = got_hashes.get(&index).cloned();
+        let complete = tokio::fs::metadata(stage).await.map(|m| m.len() == item.size).unwrap_or(false);
+        if want.is_empty() || got.as_deref() != Some(want.as_str()) || !complete {
             let _ = tokio::fs::remove_file(stage).await;
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
@@ -461,7 +492,10 @@ async fn receive(
     if failure.is_none() {
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
-                make_link(&stages[index], to, &item.path);
+                if !make_link(&stages[index], to, &item.path) {
+                    failure = Some(format!("cannot make the link {}", item.path));
+                    break;
+                }
             }
         }
         // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
@@ -566,22 +600,29 @@ fn keep_attributes(target: &Path, item: &Item) {
 
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str) {
+fn make_link(target: &Path, to: &str, rel: &str) -> bool {
     if !link_stays_inside(rel, to) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
-        return;
+        return true; // refused by policy, not a failed transfer
     }
     #[cfg(unix)]
     {
         if let Some(dir) = target.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::os::unix::fs::symlink(to, target) {
-            log::warn!("nearby: cannot make the link {}: {e}", target.display());
+        match std::os::unix::fs::symlink(to, target) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("nearby: cannot make the link {}: {e}", target.display());
+                false
+            }
         }
     }
     #[cfg(not(unix))]
-    log::info!("nearby: the link {rel} -> {to} was left out (links are not made on this platform); target {}", target.display());
+    {
+        log::info!("nearby: the link {rel} -> {to} was left out (links are not made on this platform); target {}", target.display());
+        true
+    }
 }
 
 /// Whether a link at `rel` (a path of the offer) pointing at `to` lands inside the top-level item it came with. A link sent on its
@@ -929,5 +970,163 @@ mod tests {
         assert!(!link_stays_inside("lonely-link", "target"));
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
+    }
+
+    // ---- crafted raw-client tests (EMBER): a peer that speaks the protocol by hand ----
+
+    struct AutoListener {
+        handle: std::sync::Mutex<Option<Arc<crate::Nearby>>>,
+        dest: String,
+        finished: std::sync::mpsc::Sender<crate::TransferResult>,
+    }
+
+    impl crate::NearbyListener for AutoListener {
+        fn peers_changed(&self, _: Vec<crate::Peer>) {}
+        fn offer(&self, offer: Offer) {
+            if let Some(h) = self.handle.lock().unwrap().clone() {
+                h.accept(offer.id, self.dest.clone());
+            }
+        }
+        fn receiving(&self, _: Offer) {}
+        fn progress(&self, _: u64, done: u64, total: u64) {
+            assert!(done <= total, "progress past the total: {done} / {total}");
+        }
+        fn finished(&self, _: u64, r: crate::TransferResult) {
+            let _ = self.finished.send(r);
+        }
+        fn pairing_code(&self, _: String, _: String) {}
+        fn paired(&self, _: String, _: bool) {}
+        fn visibility_changed(&self, _: Visibility) {}
+        fn speed_measured(&self, _: String, _: crate::SpeedResult) {}
+        fn status(&self, _: crate::NetStatus) {}
+    }
+
+    struct RawDevice {
+        nearby: Arc<crate::Nearby>,
+        dest: tempfile::TempDir,
+        finished: std::sync::mpsc::Receiver<crate::TransferResult>,
+        _state: tempfile::TempDir,
+    }
+
+    fn raw_device() -> RawDevice {
+        let state = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let (ftx, frx) = std::sync::mpsc::channel();
+        let listener = Arc::new(AutoListener { handle: std::sync::Mutex::new(None), dest: dest.path().to_string_lossy().into_owned(), finished: ftx });
+        let config = crate::Config {
+            name: "raw-target".into(),
+            os: "test".into(),
+            state_dir: state.path().to_string_lossy().into(),
+            inbox: inbox.path().to_string_lossy().into(),
+            auto_accept_trusted: false,
+            port: 0,
+            discovery: false,
+            everyone_minutes: 0,
+            local_only: true,
+        };
+        let nearby = crate::Nearby::start(config, listener.clone()).unwrap();
+        *listener.handle.lock().unwrap() = Some(nearby.clone());
+        nearby.set_visibility(Visibility::Everyone);
+        RawDevice { nearby, dest, finished: frx, _state: state }
+    }
+
+    async fn raw_conn(addr: SocketAddr, dir: &Path) -> anyhow::Result<(quinn::Endpoint, quinn::Connection, crate::identity::Identity)> {
+        let me = crate::identity::Identity::load_or_create(dir)?;
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>()?)?;
+        ep.set_default_client_config(crate::tls::client_config(&me)?);
+        let conn = ep.connect(addr, "rustyfiles")?.await?;
+        Ok((ep, conn, me))
+    }
+
+    fn hello(id: &str, items: Vec<Item>) -> Hello {
+        Hello { proto: proto::PROTOCOL, id: id.into(), name: "raw".into(), os: "test".into(), purpose: Purpose::Send { items } }
+    }
+
+    #[tokio::test]
+    async fn a_truncated_file_is_not_accepted_as_complete() {
+        // (EMBER fix) 10 of 100 bytes arrived with a matching hash of those 10 bytes:
+        // the receiver kept the file and reported success
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let items = vec![Item { path: "f.bin".into(), size: 100, ..Default::default() }];
+        proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
+        let answer: Answer = proto::read_frame(&mut recv).await.unwrap();
+        assert!(answer.accept, "the offer itself is fine");
+        let mut uni = conn.open_uni().await.unwrap();
+        proto::write_frame(&mut uni, &FileHeader { index: 0, offset: 0 }).await.unwrap();
+        uni.write_all(b"0123456789").await.unwrap();
+        uni.finish().unwrap();
+        let done = Done { hashes: vec![blake3::hash(b"0123456789").to_hex().to_string()] };
+        proto::write_frame(&mut send, &done).await.unwrap();
+        let outcome: Outcome = proto::read_frame(&mut recv).await.unwrap();
+        assert!(!outcome.ok, "a 10-byte file offered as 100 bytes must not pass: {outcome:?}");
+        assert!(!dev.dest.path().join("f.bin").exists(), "the truncated file must not take its final name");
+    }
+
+    #[tokio::test]
+    async fn two_streams_for_one_file_are_refused() {
+        // (EMBER fix) both file streams claimed item 0; item 1 was never sent and its
+        // missing hash compared equal to the empty default
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let items = vec![
+            Item { path: "a.bin".into(), size: 10, ..Default::default() },
+            Item { path: "b.bin".into(), size: 10, ..Default::default() },
+        ];
+        proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
+        let answer: Answer = proto::read_frame(&mut recv).await.unwrap();
+        assert!(answer.accept);
+        for payload in [b"A".repeat(10), b"B".repeat(10)] {
+            let mut uni = conn.open_uni().await.unwrap();
+            proto::write_frame(&mut uni, &FileHeader { index: 0, offset: 0 }).await.unwrap();
+            uni.write_all(&payload).await.unwrap();
+            uni.finish().unwrap();
+        }
+        let done = Done { hashes: vec![blake3::hash(&b"B".repeat(10)).to_hex().to_string(), String::new()] };
+        proto::write_frame(&mut send, &done).await.unwrap();
+        // the receiver must fail the transfer, never confirm it
+        let got = tokio::time::timeout(Duration::from_secs(20), proto::read_frame::<Outcome>(&mut recv)).await;
+        match got {
+            Ok(Ok(outcome)) => assert!(!outcome.ok, "duplicate-index streams must not pass: {outcome:?}"),
+            _ => {} // connection dropped without an Outcome: also a refusal
+        }
+        assert!(!dev.dest.path().join("a.bin").exists());
+        assert!(!dev.dest.path().join("b.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn an_offer_with_overflowing_sizes_is_declined() {
+        // (EMBER fix) four sizes of 2^62 overflowed the total (panic in dev builds)
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let items: Vec<Item> = (0..4).map(|i| Item { path: format!("f{i}.bin"), size: 1 << 62, ..Default::default() }).collect();
+        proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
+        let answer: Answer = proto::read_frame(&mut recv).await.expect("an answer, not a dead connection");
+        assert!(!answer.accept, "an offer whose sizes overflow u64 must be declined");
+    }
+
+    #[tokio::test]
+    async fn a_hello_that_never_arrives_is_dropped() {
+        // (EMBER fix) a peer that connects and sends nothing held its task forever
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, _me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (_send, mut recv) = conn.open_bi().await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(20), proto::read_frame::<Hello>(&mut recv)).await {
+            Ok(Err(_)) => {} // the server closed the stalled connection: correct
+            Ok(Ok(_)) => panic!("the server answered a hello that was never sent"),
+            Err(_) => panic!("the stalled connection is still held after 20 s"),
+        }
     }
 }

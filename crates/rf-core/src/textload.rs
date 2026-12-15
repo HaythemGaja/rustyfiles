@@ -189,8 +189,17 @@ impl TextFile {
             };
             (a, b)
         };
-        let mut buf = vec![0u8; (b - a).min(1 << 20) as usize];
-        read_at(&self.file, &mut buf, a).ok()?;
+        // read the whole line, however long, in pieces (a cap here silently truncated long lines)
+        let mut buf = Vec::with_capacity((b - a) as usize);
+        let (mut left, mut at) = (b - a, a);
+        while left > 0 {
+            let want = left.min(1 << 16) as usize;
+            let mut chunk = vec![0u8; want];
+            read_at(&self.file, &mut chunk, at).ok()?;
+            buf.extend_from_slice(&chunk);
+            at += want as u64;
+            left -= want as u64;
+        }
         let (s, _) = self.enc.decode_without_bom_handling(&buf);
         let line = s.trim_end_matches(['\n', '\r']).to_string();
         let mut c = self.cache.lock();
@@ -262,6 +271,21 @@ mod tests {
         assert_eq!(f.line(0).unwrap(), "satır 0");
         assert_eq!(f.line(9_999).unwrap(), "satır 9999");
         assert_eq!(f.encoding_name(), "UTF-8");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_read_buffer_is_read_whole() {
+        // (EMBER fix) a line over the old 1 MiB read cap came back silently truncated
+        let path = std::env::temp_dir().join(format!("rf-textload-long-{}.txt", std::process::id()));
+        let mut body = "x".repeat(2 * 1024 * 1024);
+        body.push_str("\nsecond");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        f.index_all();
+        assert_eq!(f.line_count(), 2);
+        assert_eq!(f.line(0).unwrap().len(), 2 * 1024 * 1024);
+        assert_eq!(f.line(1).unwrap(), "second");
         let _ = std::fs::remove_file(&path);
     }
 

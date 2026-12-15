@@ -145,8 +145,8 @@ fn is_codec(want: &'static str) -> fn(&Codec) -> bool {
         "eac3" => |c| matches!(c, Codec::Eac3 { .. }),
         "mp3" => |c| matches!(c, Codec::Mp3),
         "mp2" => |c| matches!(c, Codec::Other),
-        "pcm16" => |c| matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: true }),
-        "pcm24" => |c| matches!(c, Codec::Pcm { bits: 24, float: false, big_endian: true }),
+        "pcm16" => |c| matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: true, unsigned: false }),
+        "pcm24" => |c| matches!(c, Codec::Pcm { bits: 24, float: false, big_endian: true, unsigned: false }),
         _ => unreachable!(),
     }
 }

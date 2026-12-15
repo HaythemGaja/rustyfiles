@@ -174,7 +174,7 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if RESERVED.contains(&base.as_str()) {
         return Err(RenameError::Reserved);
     }
-    if name.chars().count() > 255 {
+    if name.encode_utf16().count() > 255 {
         return Err(RenameError::TooLong);
     }
     Ok(())
@@ -362,6 +362,13 @@ mod tests {
     }
     fn st(a: &str, b: &str) -> Step {
         Step { from: a.into(), to: b.into() }
+    }
+
+    #[test]
+    fn astral_names_count_in_utf16_units() {
+        // (EMBER fix) NTFS caps a name at 255 UTF-16 code units; an astral character is two
+        assert_eq!(validate(&"\u{1F600}".repeat(130)), Err(RenameError::TooLong));
+        assert_eq!(validate(&"\u{1F600}".repeat(127)), Ok(()));
     }
 
     #[test]

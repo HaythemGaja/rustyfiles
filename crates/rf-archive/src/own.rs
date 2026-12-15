@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
-use super::{Cancelled, ExtractStats, PasswordError, Progress, names, sanitize, timeconv};
+use super::{Cancelled, ExtractStats, PasswordError, Progress, ensure_contained, names, sanitize, timeconv};
 
 /// rarchive's password answers as [`PasswordError`]; anything else as a message for the user.
 pub(crate) fn map_err(e: rarchive::Error) -> anyhow::Error {
@@ -78,6 +78,8 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 /// State the writer threads share with the calling thread.
 struct Shared<'a> {
     dest: &'a Path,
+    /// Canonical destination: no member may be written through a link that leaves it.
+    canon: PathBuf,
     only: &'a crate::Only,
     done: AtomicU64,
     cancel: AtomicBool,
@@ -191,6 +193,7 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
+        ensure_contained(&self.sh.canon, self.sh.dest, &rel).map_err(|x| self.fail(x))?;
         let wanted = self.sh.dest.join(&rel);
         if e.is_dir {
             std::fs::create_dir_all(&wanted)
@@ -208,7 +211,13 @@ impl rarchive::Sink for DiskSink<'_> {
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => target = super::unique_path(&wanted, true),
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = super::unique_path(&wanted, true);
+                    if next == target {
+                        return Err(self.fail(anyhow::Error::new(x).context(format!("Dosya oluşturulamadı: {}", target.display()))));
+                    }
+                    target = next;
+                }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(format!("Dosya oluşturulamadı: {}", target.display()))));
                 }
@@ -281,12 +290,13 @@ pub(crate) fn extract(
     for e in a.entries() {
         let rel = sanitize(&display_name(e))?;
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
-            total += e.size;
+            total = total.saturating_add(e.size);
         }
     }
     std::fs::create_dir_all(dest).with_context(|| format!("Klasör oluşturulamadı: {}", dest.display()))?;
     let sh = Shared {
         dest,
+        canon: super::canon_dest(dest),
         only,
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member

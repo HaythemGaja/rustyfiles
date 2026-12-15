@@ -69,12 +69,12 @@ impl RulesFile {
                 let mut seen = std::collections::HashSet::new();
                 let mut next = f.next_id.max(1);
                 for r in &mut f.rules {
-                    if r.id == 0 || !seen.insert(r.id) {
+                    if r.id == 0 || r.id == u32::MAX || !seen.insert(r.id) {
                         r.id = next;
-                        next += 1;
+                        next = next.saturating_add(1);
                         seen.insert(r.id);
                     }
-                    next = next.max(r.id + 1);
+                    next = next.max(r.id.saturating_add(1));
                 }
                 f.next_id = next;
                 LoadOutcome::Loaded(f)
@@ -105,8 +105,8 @@ impl RulesFile {
 
     /// Adds a rule with a fresh id; returns the id.
     pub fn add(&mut self, mut rule: Rule) -> u32 {
-        let id = self.next_id.max(self.rules.iter().map(|r| r.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+        let id = self.next_id.max(self.rules.iter().map(|r| r.id.saturating_add(1)).max().unwrap_or(1));
+        self.next_id = id.saturating_add(1);
         rule.id = id;
         self.rules.push(rule);
         id
@@ -182,6 +182,21 @@ mod tests {
             auto: true,
             ..Rule::default()
         }
+    }
+
+    #[test]
+    fn a_max_id_in_the_file_does_not_panic_the_load() {
+        // (EMBER fix) a hand-edited id of u32::MAX overflowed the repair loop's `id + 1`
+        let dir = temp("maxid");
+        let path = dir.join("organizer.json");
+        let mut f = RulesFile { next_id: 1, ..RulesFile::default() };
+        let mut r = sample();
+        r.id = u32::MAX;
+        f.rules.push(r);
+        f.save(&path).unwrap();
+        let LoadOutcome::Loaded(back) = RulesFile::load(&path) else { panic!("not loaded") };
+        assert!(back.rules.iter().all(|r| r.id != 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -432,7 +432,9 @@ pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
 /// folder around it); one with a single file too; anything else goes into a new folder named
 /// after the archive.
 pub fn smart_dest(archive: &Path, into: &Path, entries: &[ArchiveEntry]) -> (PathBuf, PathBuf) {
-    if let Some(root) = single_root(entries) {
+    // the root becomes a folder under `into`: accept it only as one safe component
+    // (`../evil.txt` would otherwise make the folder escape `into`)
+    if let Some(root) = single_root(entries).filter(|r| matches!(sanitize(r), Ok(Some(p)) if p.components().count() == 1)) {
         return (into.to_path_buf(), into.join(windows_safe(&root)));
     }
     let files = entries.iter().filter(|e| !e.is_dir).count();
@@ -544,7 +546,8 @@ fn nt_mtime(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
 }
 
 fn tar_mtime(secs: u64) -> Option<SystemTime> {
-    (secs > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    // a bogus base-256 field can hold nearly u64::MAX seconds: checked, never a panic
+    (secs > 0).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))).flatten()
 }
 
 fn sz_password(opts: &Options) -> sevenz_rust2::Password {
@@ -771,6 +774,28 @@ fn map_7z(e: sevenz_rust2::Error) -> anyhow::Error {
 
 // ---------------------------------------------------------------- extract
 
+/// The canonical destination extraction writes under (the caller creates it first).
+pub(crate) fn canon_dest(dest: &Path) -> PathBuf {
+    fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
+}
+
+/// Refuses `rel` when an existing component of `dest/rel` is a symlink that leaves
+/// `canon`: [`sanitize`] is lexical, but `create_dir_all` would follow a pre-existing
+/// link out of the destination folder.
+pub(crate) fn ensure_contained(canon: &Path, dest: &Path, rel: &Path) -> Result<()> {
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if fs::symlink_metadata(&cur).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            let resolved = fs::canonicalize(&cur).with_context(|| format!("Bağlantı çözülemedi: {}", cur.display()))?;
+            if !resolved.starts_with(canon) {
+                bail!("Güvensiz arşiv girdisi (hedefin dışına giden bağlantı): {}", rel.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Extractor<'a> {
     dest: &'a Path,
     progress: &'a mut dyn FnMut(Progress),
@@ -785,6 +810,8 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
+    /// Canonical destination: no member may be written through a link that leaves it.
+    canon: PathBuf,
 }
 
 impl<'a> Extractor<'a> {
@@ -807,6 +834,7 @@ impl<'a> Extractor<'a> {
             last_emit: 0,
             read_failed: false,
             only: Only::default(),
+            canon: canon_dest(dest),
         }
     }
 
@@ -832,6 +860,7 @@ impl<'a> Extractor<'a> {
         if !self.only.wants(rel) {
             return Ok(());
         }
+        ensure_contained(&self.canon, self.dest, rel)?;
         let target = self.dest.join(rel);
         fs::create_dir_all(&target).with_context(|| format!("Klasör oluşturulamadı: {}", target.display()))?;
         self.stats.dirs += 1;
@@ -846,6 +875,7 @@ impl<'a> Extractor<'a> {
             io::copy(r, &mut io::sink()).with_context(|| format!("Arşiv girdisi okunamadı: {display}"))?;
             return Ok(());
         }
+        ensure_contained(&self.canon, self.dest, rel)?;
         let wanted = self.dest.join(rel);
         if let Some(parent) = wanted.parent() {
             fs::create_dir_all(parent).with_context(|| format!("Klasör oluşturulamadı: {}", parent.display()))?;
@@ -855,7 +885,14 @@ impl<'a> Extractor<'a> {
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => target = unique_path(&wanted, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = unique_path(&wanted, true);
+                    if next == target {
+                        // every numbered variant is taken: fail instead of spinning on the same name
+                        return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display()));
+                    }
+                    target = next;
+                }
                 Err(e) => return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display())),
             }
         };
@@ -936,7 +973,7 @@ pub fn extract_with(
         Kind::Rar => rar::extract(archive, dest_dir, opts, progress, cancelled),
         Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled),
         k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
-        k => extract_single(k, archive, dest_dir, progress, cancelled),
+        k => extract_single(k, archive, dest_dir, opts, progress, cancelled),
     }
 }
 
@@ -964,7 +1001,7 @@ fn extract_zip(
         if f.encrypted() && !f.is_dir() && first_encrypted.is_none() {
             first_encrypted = Some(i);
         }
-        total += f.size();
+        total = total.saturating_add(f.size());
     }
     let pw = opts.pw().map(|p| p.as_bytes());
     if let Some(i) = first_encrypted {
@@ -1069,7 +1106,7 @@ fn extract_7z(
     for e in &reader.archive().files {
         sanitize(&e.name)?;
         if !e.is_directory {
-            total += e.size;
+            total = total.saturating_add(e.size);
         }
     }
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only));
@@ -1116,6 +1153,7 @@ fn extract_tar(
     let total = source_len(archive)?;
     let counter = Rc::new(Cell::new(0u64));
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
+    let canon = canon_dest(dest);
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads());
@@ -1145,6 +1183,7 @@ fn extract_tar(
                         return Err(anyhow::Error::new(err).context(format!("Arşiv girdisi okunamadı: {name}")));
                     }
                     ex.emit(&name, false);
+                    ensure_contained(&canon, dest, &rel)?;
                     pw.submit(dest.join(&rel), data, mt)?;
                 } else {
                     ex.file(&rel, &name, &mut e, mt)?;
@@ -1174,12 +1213,13 @@ fn extract_single(
     kind: Kind,
     archive: &Path,
     dest: &Path,
+    opts: &Options,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let meta = fs::metadata(archive)?;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled);
+    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context("Geçersiz dosya adı")?;
@@ -1414,7 +1454,25 @@ fn unique_split_path(p: &Path) -> PathBuf {
         s.push(".001");
         PathBuf::from(s)
     };
-    let free = |p: &Path| fs::symlink_metadata(p).is_err() && fs::symlink_metadata(first(p)).is_err();
+    let free = |p: &Path| {
+        if fs::symlink_metadata(p).is_ok() || fs::symlink_metadata(first(p)).is_ok() {
+            return false;
+        }
+        // any numbered sibling (`a.zip.003` from an older set) also makes the base taken:
+        // left alone it would join the new set when a reader chains the volumes
+        let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { return true };
+        let parent = p.parent().unwrap_or(Path::new(""));
+        let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let prefix = format!("{fname}.");
+        let numbered = |n: &str| n.len() > prefix.len() + 2 && n[prefix.len()..].bytes().all(|b| b.is_ascii_digit());
+        match fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().all(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !(n.starts_with(&prefix) && numbered(&n))
+            }),
+            Err(_) => true,
+        }
+    };
     if free(p) {
         return p.to_path_buf();
     }
@@ -1765,6 +1823,174 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_huge_tar_mtime_does_not_panic() {
+        // (EMBER fix) a base-256 mtime near u64::MAX overflowed SystemTime addition
+        assert_eq!(tar_mtime(u64::MAX), None);
+        assert_eq!(tar_mtime(0), None);
+        assert!(tar_mtime(1_700_000_000).is_some());
+    }
+
+    #[test]
+    fn smart_dest_never_escapes_into() {
+        // (EMBER fix) a ".." root made the result folder land outside the chosen folder
+        let dir = tmp("smartesc");
+        let arc = dir.join("a.zip");
+        let (_into, folder) = smart_dest(&arc, &dir, &[ent("../evil.txt", false)]);
+        assert!(folder.starts_with(&dir), "{folder:?}");
+        assert!(!folder.components().any(|c| c.as_os_str() == ".."), "{folder:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_set_finds_uppercase_and_existing_rar_parts() {
+        // (EMBER fix) no phantom first part; uppercase sets are found on case-sensitive volumes
+        let d = tmp("volrar");
+        fs::write(d.join("o.r00"), b"x").unwrap();
+        assert_eq!(crate::volume::volume_set(&d.join("o.r00")), vec![d.join("o.r00")]);
+        fs::write(d.join("V.PART1.RAR"), b"x").unwrap();
+        fs::write(d.join("V.PART2.RAR"), b"x").unwrap();
+        assert_eq!(crate::volume::volume_set(&d.join("V.PART1.RAR")), vec![d.join("V.PART1.RAR"), d.join("V.PART2.RAR")]);
+        fs::write(d.join("W.RAR"), b"x").unwrap();
+        fs::write(d.join("W.R00"), b"x").unwrap();
+        assert_eq!(crate::volume::volume_set(&d.join("W.RAR")), vec![d.join("W.RAR"), d.join("W.R00")]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn extraction_does_not_follow_a_symlink_out_of_dest() {
+        // (EMBER fix) a pre-existing symlink inside the destination must not redirect writes outside it
+        let out = tmp("symlinkdest");
+        let outside = out.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = out.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        let arch = out.join("a.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.start_file("link/evil.txt", o).unwrap();
+            zw.write_all(b"payload").unwrap();
+            zw.finish().unwrap();
+        }
+        let r = extract(&arch, &dest, &mut |_| {}, &|| false);
+        assert!(r.is_err(), "extraction through the symlink must be refused");
+        assert!(!outside.join("evil.txt").exists(), "nothing may be written outside dest");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn declared_sizes_past_u64_max_do_not_panic() {
+        // (EMBER fix) two entries declaring u64::MAX overflowed the progress total
+        let out = tmp("bigsize");
+        let arch = out.join("big.zip");
+        // hand-build the same archive as zip64 with uncompressed sizes of u64::MAX
+        // (the zip crate only writes zip64 extras when a size actually needs them)
+        let build = |arch: &Path| {
+            let mut b: Vec<u8> = Vec::new();
+            let mut centrals: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            for name in ["a.txt", "b.txt"] {
+                let crc = crc32fast::hash(b"x");
+                let mut extra = Vec::new();
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&16u16.to_le_bytes());
+                extra.extend_from_slice(&u64::MAX.to_le_bytes());
+                extra.extend_from_slice(&1u64.to_le_bytes());
+                let offset = b.len() as u32;
+                b.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&crc.to_le_bytes());
+                b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                b.extend_from_slice(name.as_bytes());
+                b.extend_from_slice(&extra);
+                b.push(b'x');
+                centrals.push((name.as_bytes().to_vec(), crc, offset));
+            }
+            let cd_start = b.len() as u32;
+            for (name, crc, offset) in &centrals {
+                let mut extra = Vec::new();
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&16u16.to_le_bytes());
+                extra.extend_from_slice(&u64::MAX.to_le_bytes());
+                extra.extend_from_slice(&1u64.to_le_bytes());
+                b.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&crc.to_le_bytes());
+                b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&offset.to_le_bytes());
+                b.extend_from_slice(name);
+                b.extend_from_slice(&extra);
+            }
+            let cd_size = b.len() as u32 - cd_start;
+            b.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&cd_size.to_le_bytes());
+            b.extend_from_slice(&cd_start.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            fs::write(arch, &b).unwrap();
+        };
+        build(&arch);
+        // the property under test: extraction returns (Ok or Err), it must not panic
+        let _ = extract(&arch, &out.join("d"), &mut |_| {}, &|| false);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn single_file_extraction_honours_only() {
+        // (EMBER fix) a lone .gz ignored Options::only and wrote the deselected file
+        let out = tmp("single");
+        let arch = out.join("not.txt.gz");
+        {
+            let mut enc = flate2::write::GzEncoder::new(File::create(&arch).unwrap(), flate2::Compression::new(6));
+            enc.write_all(b"hello").unwrap();
+            enc.finish().unwrap();
+        }
+        let dest = out.join("d");
+        let opts = Options { only: vec!["something-else".into()], ..Default::default() };
+        let st = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.files, 0);
+        assert!(!dest.join("not.txt").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_stale_higher_part_makes_the_base_name_taken() {
+        // (EMBER fix) an old a.zip.003 silently joined a new split set (only .001 was checked)
+        let root = make_tree();
+        let out = tmp("stale");
+        fs::write(out.join("a.zip.003"), b"STALE").unwrap();
+        let opts = CompressOptions { volume_size: Some(100_000), dict_size: Some(1 << 20), ..Default::default() };
+        let st = compress_with(&[root.clone()], &out.join("a.zip"), Format::Zip, 0, &opts, &mut |_| {}, &|| false).unwrap();
+        assert!(st.path.file_name().unwrap().to_string_lossy().starts_with("a (2).zip"), "{:?}", st.path);
+        assert_eq!(fs::read(out.join("a.zip.003")).unwrap(), b"STALE", "the stale part is left alone");
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn device_names_keep_their_data() {

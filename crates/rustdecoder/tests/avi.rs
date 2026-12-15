@@ -103,7 +103,7 @@ fn check_clip(name: &str, video: &[&str], audio: &[&str], a_ok: fn(&Codec) -> bo
 
 #[test]
 fn h264_pcm() {
-    check_clip("a_h264_pcm.avi", H264, &["-c:a", "pcm_s16le"], |c| matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: false }), (48000, 1), false);
+    check_clip("a_h264_pcm.avi", H264, &["-c:a", "pcm_s16le"], |c| matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: false, unsigned: false }), (48000, 1), false);
 }
 
 #[test]

@@ -58,7 +58,8 @@ impl Location {
                 "query" => query = Some(v),
                 "crumb" if root.is_none() => {
                     if let Some(loc) = v.get(..9).filter(|p| p.eq_ignore_ascii_case("location:")).map(|_| &v[9..]) {
-                        root = Some(PathBuf::from(percent_decode(loc)));
+                        // `v` is already decoded once above: a second decode would turn a real "%20" in the folder name into a space
+                        root = Some(PathBuf::from(loc));
                     }
                 }
                 _ => {}
@@ -98,6 +99,7 @@ impl Location {
                 Some(par) if !par.as_os_str().is_empty() => Some(Location::Path(par.to_path_buf())),
                 _ => Some(Location::Home),
             },
+            Location::Search { root, .. } if root.as_os_str().is_empty() => Some(Location::Home),
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads => {
@@ -355,6 +357,13 @@ mod tests {
     }
 
     #[test]
+    fn folderless_search_goes_home() {
+        // (EMBER fix) a search started on Home has no folder: Up goes Home, not to an empty path
+        let l = Location::Search { root: PathBuf::new(), query: "x".into() };
+        assert_eq!(l.parent(), Some(Location::Home));
+    }
+
+    #[test]
     fn redacts() {
         assert_eq!(redact_credentials("ftp://u:pw@h/x"), "ftp://u@h/x");
         assert_eq!(redact_credentials("ftp://u@h/x"), "ftp://u@h/x");
@@ -416,13 +425,26 @@ pub fn clean_path(p: &Path) -> PathBuf {
     let s = s.replace('/', "\\");
     // the prefix: `C:` or a UNC `\\server\share`
     let (prefix, rest) = if let Some(body) = s.strip_prefix("\\\\") {
-        let mut it = body.split(B).filter(|x| !x.is_empty());
-        match (it.next(), it.next()) {
-            (Some(server), Some(share)) => {
-                let after_share = body.find(share).map_or(body.len(), |i| i + share.len());
-                (format!("{B}{B}{server}{B}{share}"), body[after_share..].to_string())
+        // the first two non-empty components, and where the second one ends in the text:
+        // searching the share's name could find it inside the server's (`\\sharenas\share`)
+        let (mut server, mut share, mut after_share) = ("", "", body.len());
+        let (mut off, mut seen) = (0usize, 0usize);
+        for part in body.split(B) {
+            if !part.is_empty() {
+                seen += 1;
+                if seen == 1 {
+                    server = part;
+                } else {
+                    share = part;
+                    after_share = off + part.len();
+                    break;
+                }
             }
-            (Some(server), None) => return PathBuf::from(format!("{B}{B}{server}")),
+            off += part.len() + 1;
+        }
+        match (server.is_empty(), share.is_empty()) {
+            (false, false) => (format!("{B}{B}{server}{B}{share}"), body[after_share..].to_string()),
+            (false, true) => return PathBuf::from(format!("{B}{B}{server}")),
             _ => return p.to_path_buf(),
         }
     } else if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
@@ -473,6 +495,10 @@ mod clean_tests {
         assert_eq!(c("||?|C:|a/b".replace('|', "\\").as_str()), "||?|C:|a/b");
         assert_eq!(c("C:/Fotoğraflar/Tatil"), "C:|Fotoğraflar|Tatil");
         assert_eq!(c("klasör/alt"), "klasör|alt");
+        // the share's name inside the server's name must not cut the path short (EMBER fix)
+        assert_eq!(c("||sharenas|share|dir".replace('|', "\\").as_str()), "||sharenas|share|dir");
+        // doubled separators between server and share
+        assert_eq!(c("||nas||share|dir".replace('|', "\\").as_str()), "||nas|share|dir");
     }
 }
 
@@ -528,6 +554,9 @@ mod search_ms_tests {
         assert_eq!(Location::from_search_ms("search-ms:crumb=location:C:%5C"), None);
         assert_eq!(Location::from_search_ms("search-ms:query=x"), None);
         assert_eq!(Location::from_search_ms(r"C:\Users"), None);
+        // an encoded "%20" in the folder name itself stays "%20": decoded once, not twice (EMBER fix)
+        let l = Location::from_search_ms("search-ms:query=x&crumb=location:C%3A%5C100%2520sure");
+        assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"C:\100%20sure"), query: "x".into() }));
     }
 }
 

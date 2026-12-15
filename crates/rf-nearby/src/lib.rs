@@ -18,7 +18,7 @@ mod transfer;
 mod trust;
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -192,7 +192,8 @@ impl Nearby {
         let client = tls::client_config(&me).map_err(net)?;
         let endpoint = {
             let _guard = rt.enter();
-            quinn::Endpoint::server(server, SocketAddr::from((if config.local_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] }, config.port))).map_err(|e| NearbyError::Network(e.to_string()))?
+            // dual-stack when exposed: an IPv4-only bind made IPv6 peers unreachable
+            quinn::Endpoint::server(server, SocketAddr::from(if config.local_only { (Ipv4Addr::LOCALHOST, config.port).into() } else { SocketAddr::from((Ipv6Addr::UNSPECIFIED, config.port)) })).map_err(|e| NearbyError::Network(e.to_string()))?
         };
         let inner = Arc::new(Inner {
             trust: Mutex::new(trust::TrustStore::load(&dir)),

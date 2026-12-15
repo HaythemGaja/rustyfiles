@@ -55,16 +55,20 @@ pub fn squarify(weights: &[u64], bounds: Rect) -> Vec<Rect> {
     // work in f64 so long lists of tiny items do not drift
     let (mut x, mut y, mut w, mut h) = (bounds.x as f64, bounds.y as f64, bounds.w as f64, bounds.h as f64);
     let areas: Vec<f64> = weights.iter().map(|&v| v as f64 * scale).collect();
-    let n = areas.iter().position(|&a| a <= 0.0).unwrap_or(areas.len());
+    // lay out the positive items only (a zero weight keeps its empty pre-filled rect);
+    // stopping at the first zero would starve every positive item after it
+    let live: Vec<usize> = areas.iter().enumerate().filter(|&(_, &a)| a > 0.0).map(|(i, _)| i).collect();
+    let la: Vec<f64> = live.iter().map(|&i| areas[i]).collect();
+    let n = la.len();
     let mut i = 0;
     while i < n {
         // the row goes along the shorter side
         let side = w.min(h);
         let mut j = i + 1;
-        let mut sum = areas[i];
+        let mut sum = la[i];
         while j < n {
-            let next = sum + areas[j];
-            if worst(&areas[i..=j], next, side) <= worst(&areas[i..j], sum, side) {
+            let next = sum + la[j];
+            if worst(&la[i..=j], next, side) <= worst(&la[i..j], sum, side) {
                 sum = next;
                 j += 1;
             } else {
@@ -78,8 +82,8 @@ pub fn squarify(weights: &[u64], bounds: Rect) -> Vec<Rect> {
             let cw = if last { w } else { (sum / h).min(w) };
             let mut cy = y;
             for k in i..j {
-                let ch = if k == j - 1 { y + h - cy } else { areas[k] / cw };
-                out[k] = Rect::new(x as f32, cy as f32, cw as f32, ch as f32);
+                let ch = if k == j - 1 { y + h - cy } else { la[k] / cw };
+                out[live[k]] = Rect::new(x as f32, cy as f32, cw as f32, ch as f32);
                 cy += ch;
             }
             x += cw;
@@ -88,8 +92,8 @@ pub fn squarify(weights: &[u64], bounds: Rect) -> Vec<Rect> {
             let rh = if last { h } else { (sum / w).min(h) };
             let mut cx = x;
             for k in i..j {
-                let cw = if k == j - 1 { x + w - cx } else { areas[k] / rh };
-                out[k] = Rect::new(cx as f32, y as f32, cw as f32, rh as f32);
+                let cw = if k == j - 1 { x + w - cx } else { la[k] / rh };
+                out[live[k]] = Rect::new(cx as f32, y as f32, cw as f32, rh as f32);
                 cx += cw;
             }
             y += rh;
@@ -146,6 +150,9 @@ mod tests {
         assert!((r[0].area() + r[1].area() - 10000.0).abs() < 1.0);
         assert!(squarify(&[], Rect::new(0.0, 0.0, 10.0, 10.0)).is_empty());
         assert!(squarify(&[1, 2], Rect::new(0.0, 0.0, 0.0, 10.0)).iter().all(|r| r.area() == 0.0));
+        // (EMBER fix) a zero before a positive weight must not starve everything after it
+        check(&[5, 0, 5], Rect::new(0.0, 0.0, 100.0, 100.0));
+        check(&[0, 5, 5], Rect::new(0.0, 0.0, 100.0, 100.0));
     }
 
     #[test]

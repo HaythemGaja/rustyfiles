@@ -49,9 +49,14 @@ impl Shelf {
     }
     /// After a move: replaces moved items with their new locations.
     pub fn relocate(&mut self, from: &Path, to: &Path) {
-        let k = key(from);
+        let (fk, tk) = (key(from), key(to));
+        // relocating onto a path already on the shelf must not duplicate it: the moved
+        // entry takes its place and the older duplicate goes (a case-only rename keeps its slot)
+        if fk != tk {
+            self.items.retain(|i| key(i) != tk);
+        }
         for i in &mut self.items {
-            if key(i) == k {
+            if key(i) == fk {
                 *i = to.to_path_buf();
             }
         }
@@ -72,5 +77,9 @@ mod tests {
         assert_eq!(s.len(), 2);
         s.relocate(Path::new(r"C:\c"), Path::new(r"D:\c"));
         assert!(s.contains(Path::new(r"d:\C")));
+        // (EMBER fix) relocating onto a path already on the shelf keeps the shelf unique
+        s.add([PathBuf::from(r"C:\x")]);
+        s.relocate(Path::new(r"C:\x"), Path::new(r"c:\A.TXT"));
+        assert_eq!(s.items(), &[PathBuf::from(r"D:\c"), PathBuf::from(r"c:\A.TXT")]);
     }
 }

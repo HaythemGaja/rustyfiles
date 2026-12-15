@@ -51,30 +51,48 @@ pub fn volume_set(first: &Path) -> Vec<PathBuf> {
     let Some(name) = first.file_name().and_then(|n| n.to_str()) else { return vec![first.to_path_buf()] };
     let dir = first.parent().unwrap_or(Path::new(""));
     // RAR sets: x.part1.rar, x.part2.rar ... / x.rar, x.r00, x.r01 ...
-    if let Some((base, _, width)) = rar_part_name(name) {
-        let mut out = Vec::new();
-        for i in 1..100_000u32 {
-            let p = dir.join(format!("{base}.part{i:0width$}.rar"));
-            if !p.is_file() {
+    // matched case-insensitively against what is actually on disk: regenerated lowercase
+    // names missed uppercase sets (`V.PART1.RAR`) and invented a missing first part
+    let on_disk = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+    };
+    if let Some((base, _, _)) = rar_part_name(name) {
+        let mut found: Vec<(u32, PathBuf)> = Vec::new();
+        for n in on_disk(dir) {
+            if let Some((b, num, _)) = rar_part_name(&n) {
+                if b.eq_ignore_ascii_case(base) {
+                    found.push((num, dir.join(&n)));
+                }
+            }
+        }
+        found.sort_by_key(|(num, _)| *num);
+        found.dedup_by_key(|(num, _)| *num);
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (num, p) in found {
+            if num != out.len() as u32 + 1 {
                 break;
             }
             out.push(p);
         }
         return if out.is_empty() { vec![first.to_path_buf()] } else { out };
     }
-    let old_base = rar_old_base(name).or_else(|| name.to_ascii_lowercase().ends_with(".rar").then(|| &name[..name.len() - 4]));
+    let old_base = rar_old_base(name).or_else(|| (name.len() > 4 && name.to_ascii_lowercase().ends_with(".rar")).then(|| &name[..name.len() - 4]));
     if let Some(base) = old_base {
-        let mut out = vec![dir.join(format!("{base}.rar"))];
+        let names = on_disk(dir);
+        let find = |want: String| names.iter().find(|n| n.eq_ignore_ascii_case(&want)).map(|n| dir.join(n));
+        let mut out: Vec<PathBuf> = Vec::new();
+        if let Some(p) = find(format!("{base}.rar")) {
+            out.push(p);
+        }
         'outer: for letter in ['r', 's'] {
             for i in 0..100u32 {
-                let p = dir.join(format!("{base}.{letter}{i:02}"));
-                if !p.is_file() {
-                    break 'outer;
+                match find(format!("{base}.{letter}{i:02}")) {
+                    Some(p) => out.push(p),
+                    None => break 'outer,
                 }
-                out.push(p);
             }
         }
-        return out;
+        return if out.is_empty() { vec![first.to_path_buf()] } else { out };
     }
     let Some((base, num)) = split_number(name) else {
         return vec![first.to_path_buf()];
@@ -115,7 +133,7 @@ impl VolumeReader {
             let f = File::open(p)?;
             let len = f.metadata()?.len();
             starts.push(total);
-            total += len;
+            total = total.saturating_add(len);
             parts.push((f, len));
         }
         Ok(VolumeReader { parts, starts, total, pos: 0 })

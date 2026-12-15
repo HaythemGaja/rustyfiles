@@ -53,7 +53,9 @@ impl Resampler {
         let ratio = out_rate as f64 / in_rate as f64;
         // cut-off a little under the lower of the two Nyquists, to leave a transition band
         let fc = if ratio < 1.0 { ratio * 0.97 } else { 1.0 };
-        let half = HALF_WIDTH as f64 / fc;
+        // cap the stretched kernel: a crafted container can claim a multi-GHz sample rate,
+        // which would otherwise size this table in gigabytes before the first sample
+        let half = (HALF_WIDTH as f64 / fc).min(4096.0);
         let n = (half * RES as f64).ceil() as usize + 2;
         let table = (0..n)
             .map(|i| {
@@ -103,8 +105,9 @@ impl Resampler {
             out.extend_from_slice(&acc);
             self.pos += self.step;
         }
-        // drop frames no later output can reach
-        let keep_from = (self.pos - self.half).floor().max(0.0) as usize;
+        // drop frames no later output can reach (never more than are buffered: an extreme
+        // downsampling step can jump `pos` past the end of what has arrived)
+        let keep_from = ((self.pos - self.half).floor().max(0.0) as usize).min(frames);
         if keep_from > 0 {
             self.buf.drain(..keep_from * ch);
             self.pos -= keep_from as f64;
@@ -247,5 +250,17 @@ mod tests {
         // centre only reaches both sides equally
         map_channels(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 6, 2, &mut o);
         assert!((o[0] - o[1]).abs() < 1e-6 && o[0] > 0.2);
+    }
+
+    #[test]
+    fn a_crafted_rate_cannot_force_a_gigantic_kernel() {
+        // (EMBER fix) a container claiming u32::MAX Hz sized the table at gigabytes
+        let r = Resampler::new(u32::MAX, 48000, 2);
+        assert!(r.table.len() < 3_000_000, "kernel table is {} entries", r.table.len());
+        let mut r = Resampler::new(u32::MAX, 48000, 2);
+        let mut out = Vec::new();
+        r.process(&[0.5f32; 8], &mut out);
+        r.finish(&mut out);
+        assert!(!out.is_empty());
     }
 }

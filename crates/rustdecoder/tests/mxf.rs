@@ -205,7 +205,7 @@ fn track_properties() {
     assert!(rustdecoder::dnx::is_dnx_fourcc(&v.fourcc));
     assert!((v.frame_rate() - 25.0).abs() < 1e-9);
     let a = m.audio().unwrap();
-    assert!(matches!(a.codec, Codec::Pcm { bits: 24, float: false, big_endian: false }), "{:?}", a.codec);
+    assert!(matches!(a.codec, Codec::Pcm { bits: 24, float: false, big_endian: false, unsigned: false }), "{:?}", a.codec);
     let m = movie(&find("dnxhr_hq_op1a"));
     assert_eq!(&m.video().unwrap().fourcc, b"AVdh");
     assert!(matches!(m.audio().unwrap().codec, Codec::Pcm { bits: 16, .. }));
@@ -227,7 +227,7 @@ fn track_properties() {
     // D-10: 4 channels of 24 bit AES3, read back as plain PCM, interlaced picture stored as fields
     let m = movie(&find("d10"));
     let a = m.audio().unwrap();
-    assert!(matches!(a.codec, Codec::Pcm { bits: 24, float: false, big_endian: false }));
+    assert!(matches!(a.codec, Codec::Pcm { bits: 24, float: false, big_endian: false, unsigned: false }));
     assert_eq!(a.fourcc, rustdecoder::mp4::AES3);
     let mut f = File::open(find("d10")).unwrap();
     let mut buf = Vec::new();

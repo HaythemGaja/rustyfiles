@@ -1027,7 +1027,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
                         sample_pos += n as i64;
                     }
                     out_channels = ch.min(sub.max(1));
-                    codec = Codec::Pcm { bits, float: false, big_endian: false };
+                    codec = Codec::Pcm { bits, float: false, big_endian: false, unsigned: false };
                     aes3_fourcc = true;
                 } else if clip {
                     let st = Stream::new(&g.elems);
@@ -1052,7 +1052,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
                         samples.push(Sample { offset: off, size: (n * frame_bytes) as u32, dts: at as i64, pts: at as i64, key: true });
                         at += n;
                     }
-                    codec = Codec::Pcm { bits, float: false, big_endian: false };
+                    codec = Codec::Pcm { bits, float: false, big_endian: false, unsigned: false };
                 } else {
                     let fb = (bytes * ch) as u64;
                     let mut at = 0i64;
@@ -1064,7 +1064,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
                         samples.push(Sample { offset: e.off, size: (n * fb) as u32, dts: at, pts: at, key: true });
                         at += n as i64;
                     }
-                    codec = Codec::Pcm { bits, float: false, big_endian: false };
+                    codec = Codec::Pcm { bits, float: false, big_endian: false, unsigned: false };
                 }
                 fourcc = if aes3_fourcc { crate::mp4::AES3 } else { *b"lpcm" };
             } else {

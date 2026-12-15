@@ -164,9 +164,14 @@ pub fn delete(
 
 /// Validates a single path component typed by the user (rename / new folder).
 fn valid_name(name: &str) -> Result<()> {
+    // the extractor's rules too (`sanitize` / `windows_safe` in lib.rs): a name it would
+    // refuse or silently rewrite must not be written into the archive in the first place
     let bad = name.is_empty()
         || name == "."
         || name == ".."
+        || name.ends_with(['.', ' '])
+        || name.trim_end_matches(['.', ' ']).is_empty()
+        || super::windows_safe(name) != name
         || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control());
     if bad {
         bail!("Geçersiz ad");
@@ -647,6 +652,16 @@ mod tests {
         let mut v: Vec<String> = list_with(arch, o).unwrap().iter().map(|e| norm(&e.path)).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn names_the_extractor_rejects_are_refused_at_edit_time() {
+        // (EMBER fix) "..." renamed fine, then the extractor refused its own archive
+        let (_out, arch) = build(Some(Format::Zip), "n.zip", None);
+        let o = opts(None);
+        for bad in ["...", "a.", "x ", "CON", "nul.txt"] {
+            assert!(err(run_rename(&arch, "proje/a.txt", bad, &o)).contains("Geçersiz ad"), "{bad}");
+        }
     }
 
     fn run_rename(arch: &Path, from: &str, to: &str, o: &Options) -> Result<EditStats> {

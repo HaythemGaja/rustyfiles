@@ -24,7 +24,12 @@ impl Identity {
     pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
         let (cert_path, key_path) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
         if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-            return Ok(Identity::from_parts(CertificateDer::from(cert), key));
+            let cert = CertificateDer::from(cert);
+            // a crash can truncate one file mid-write and leave a mismatched pair that
+            // every later launch would load blindly: remake the identity instead
+            if pair_ok(&cert, &key) {
+                return Ok(Identity::from_parts(cert, key));
+            }
         }
         std::fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;
         let key = rcgen::KeyPair::generate().context("cannot make a key")?;
@@ -32,7 +37,7 @@ impl Identity {
         let cert = params.self_signed(&key).context("cannot sign the certificate")?;
         let (cert, key) = (cert.der().clone(), key.serialize_der());
         write_private(&key_path, &key)?;
-        std::fs::write(&cert_path, cert.as_ref()).with_context(|| format!("cannot write {}", cert_path.display()))?;
+        write_file(&cert_path, cert.as_ref())?;
         Ok(Identity::from_parts(cert, key))
     }
 
@@ -58,21 +63,37 @@ pub fn id_of(fingerprint: &str) -> String {
     fingerprint.chars().take(20).collect()
 }
 
+/// Whether the certificate parses and belongs to the key (rustls checks the SPKI match).
+fn pair_ok(cert: &CertificateDer<'_>, key: &[u8]) -> bool {
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::sign::CertifiedKey::from_der(vec![cert.clone().into_owned()], key, &provider).is_ok()
+}
+
+/// Writes via a temporary file + rename, so a crash cannot leave a half-written identity file.
+fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
+}
+
 /// The private key: written so that only this user can read it where the platform lets us say so.
 fn write_private(path: &PathBuf, bytes: &[u8]) -> anyhow::Result<()> {
+    // via a temporary file + rename, like the certificate: no half-written key
+    let tmp = path.with_extension("tmp");
     #[cfg(unix)]
     {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
-        Ok(())
     }
     #[cfg(not(unix))]
     {
         // (on Windows the state folder is in the user's own profile, which other users can't read)
-        std::fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
+        std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
     }
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -85,5 +106,18 @@ mod tests {
         assert_eq!(a.fingerprint, b.fingerprint);
         assert_eq!(a.id.len(), 20);
         assert_eq!(super::fingerprint(&a.cert), a.fingerprint);
+    }
+
+    #[test]
+    fn a_corrupt_pair_is_remade_not_bricked() {
+        // (EMBER fix) a truncated cert.der used to be returned blindly forever
+        let dir = tempfile::tempdir().unwrap();
+        let a = super::Identity::load_or_create(dir.path()).unwrap();
+        std::fs::write(dir.path().join("cert.der"), b"not a certificate").unwrap();
+        let b = super::Identity::load_or_create(dir.path()).unwrap();
+        assert_ne!(a.fingerprint, b.fingerprint, "a fresh identity replaces the corrupt pair");
+        assert!(crate::tls::server_config(&b).is_ok(), "the remade pair must be usable");
+        let c = super::Identity::load_or_create(dir.path()).unwrap();
+        assert_eq!(b.fingerprint, c.fingerprint, "and stable on reload");
     }
 }

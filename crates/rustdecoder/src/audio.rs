@@ -45,7 +45,7 @@ pub struct AudioBlock {
 
 enum Kind_ {
     Flac(Box<FlacDecoder>),
-    Pcm { bits: u16, float: bool, big_endian: bool },
+    Pcm { bits: u16, float: bool, big_endian: bool, unsigned: bool },
     #[cfg(windows)]
     Mft(MftCodec, Box<AudioMft>),
 }
@@ -142,11 +142,11 @@ impl AudioDecoder {
         let channels = track.channels.max(1);
         let mut flac_channels = 0;
         let (kind, codec) = match &track.codec {
-            Codec::Pcm { bits, float, big_endian } => {
+            Codec::Pcm { bits, float, big_endian, unsigned } => {
                 if !matches!((*bits, *float), (8 | 16 | 24 | 32, false) | (32 | 64, true)) {
                     return Err(Error::Unsupported("PCM sample size"));
                 }
-                (Kind_::Pcm { bits: *bits, float: *float, big_endian: *big_endian }, "PCM")
+                (Kind_::Pcm { bits: *bits, float: *float, big_endian: *big_endian, unsigned: *unsigned }, "PCM")
             }
             #[cfg(windows)]
             Codec::Aac { config } => Self::mft(MftCodec::Aac, config, &mut sample_rate, channels)?,
@@ -378,7 +378,7 @@ impl AudioDecoder {
         let rate = self.info.sample_rate as i128;
         let ts = self.track.timescale.max(1) as i128;
         match &mut self.kind {
-            Kind_::Pcm { bits, float, big_endian } => {
+            Kind_::Pcm { bits, float, big_endian, unsigned } => {
                 let Some(s) = self.track.samples.get(self.next).copied() else { return Ok(false) };
                 self.track.read_sample(&mut self.file, self.next, &mut self.buf)?;
                 self.next += 1;
@@ -388,7 +388,7 @@ impl AudioDecoder {
                 let slack = (rate / ts) as i64 + 1;
                 self.pending_start = if self.cursor_set && (derived - self.cursor).abs() <= slack { self.cursor } else { derived };
                 self.cursor_set = true;
-                convert_pcm(&self.buf, *bits, *float, *big_endian, &mut self.pending);
+                convert_pcm(&self.buf, *bits, *float, *big_endian, *unsigned, &mut self.pending);
                 let ch = self.info.channels as usize;
                 self.pending.truncate(self.pending.len() / ch * ch);
                 self.cursor = self.pending_start + (self.pending.len() / ch) as i64;
@@ -464,17 +464,31 @@ fn opus_packet_frames(p: &[u8]) -> Option<usize> {
     Some(count * unit * 120)
 }
 
-/// Raw PCM bytes to `f32`, appended to `out`.
-pub fn convert_pcm(b: &[u8], bits: u16, float: bool, big: bool, out: &mut Vec<f32>) {
+/// Raw PCM bytes to `f32`, appended to `out`. `unsigned` (8-bit WAV/AVI, `lpcm` without
+/// the signed flag, Matroska UINT): the value is offset binary around half range.
+pub fn convert_pcm(b: &[u8], bits: u16, float: bool, big: bool, unsigned: bool, out: &mut Vec<f32>) {
     match (bits, float) {
-        (8, false) => out.extend(b.iter().map(|&x| x as i8 as f32 / 128.0)),
+        (8, false) => out.extend(b.iter().map(|&x| if unsigned { (x as f32 - 128.0) / 128.0 } else { x as i8 as f32 / 128.0 })),
+        (16, false) if unsigned => out.extend(b.chunks_exact(2).map(|c| {
+            let v = if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) };
+            (v as f32 - 32768.0) / 32768.0
+        })),
         (16, false) => out.extend(b.chunks_exact(2).map(|c| {
             let v = if big { i16::from_be_bytes([c[0], c[1]]) } else { i16::from_le_bytes([c[0], c[1]]) };
             v as f32 / 32768.0
         })),
+        (24, false) if unsigned => out.extend(b.chunks_exact(3).map(|c| {
+            let v = if big { (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32 } else { (c[2] as u32) << 16 | (c[1] as u32) << 8 | c[0] as u32 };
+            (v as f32 - 8_388_608.0) / 8_388_608.0
+        })),
         (24, false) => out.extend(b.chunks_exact(3).map(|c| {
             let v = if big { (c[0] as i32) << 16 | (c[1] as i32) << 8 | c[2] as i32 } else { (c[2] as i32) << 16 | (c[1] as i32) << 8 | c[0] as i32 };
             ((v << 8) >> 8) as f32 / 8_388_608.0
+        })),
+        (32, false) if unsigned => out.extend(b.chunks_exact(4).map(|c| {
+            let a = [c[0], c[1], c[2], c[3]];
+            let v = if big { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) };
+            ((v as f64 - 2_147_483_648.0) / 2_147_483_648.0) as f32
         })),
         (32, false) => out.extend(b.chunks_exact(4).map(|c| {
             let a = [c[0], c[1], c[2], c[3]];
@@ -870,7 +884,7 @@ mod mft {
                             let bytes = std::slice::from_raw_parts(p, len as usize).to_vec();
                             buf.Unlock().map_err(|e| gpu_err("unlock output", e))?;
                             let mut pcm = Vec::with_capacity(bytes.len() / 4);
-                            super::convert_pcm(&bytes, self.bits as u16, self.float, false, &mut pcm);
+                            super::convert_pcm(&bytes, self.bits as u16, self.float, false, false, &mut pcm);
                             if pcm.is_empty() {
                                 continue;
                             }
@@ -893,5 +907,21 @@ mod mft {
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod convert_tests {
+    use super::convert_pcm;
+
+    #[test]
+    fn eight_bit_unsigned_is_offset_binary() {
+        // (EMBER fix) WAV/AVI 8-bit PCM is unsigned: 0x80 is silence, not -full-scale
+        let mut v = Vec::new();
+        convert_pcm(&[0x80, 0xFF, 0x00], 8, false, false, true, &mut v);
+        assert_eq!(v, [0.0, 127.0 / 128.0, -1.0]);
+        let mut s = Vec::new();
+        convert_pcm(&[0x80, 0xFF, 0x00], 8, false, false, false, &mut s);
+        assert_eq!(s, [-1.0, -1.0 / 128.0, 0.0], "signed sources keep the old reading");
     }
 }

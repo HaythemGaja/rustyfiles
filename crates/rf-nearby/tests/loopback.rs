@@ -56,6 +56,10 @@ struct Device {
 }
 
 fn device(name: &str, auto_accept_trusted: bool) -> Device {
+    device_ex(name, auto_accept_trusted, true)
+}
+
+fn device_ex(name: &str, auto_accept_trusted: bool, local_only: bool) -> Device {
     let state = tempfile::tempdir().unwrap();
     let inbox = tempfile::tempdir().unwrap();
     let (tx, rx) = channel();
@@ -68,7 +72,7 @@ fn device(name: &str, auto_accept_trusted: bool) -> Device {
         port: 0,
         discovery: false,
         everyone_minutes: 0,
-        local_only: true,
+        local_only,
     };
     let nearby = Nearby::start(config, Arc::new(Listener(Mutex::new(tx)))).unwrap();
     Device { nearby, events: rx, inbox, _state: state }
@@ -344,4 +348,27 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert!(b.events.recv_timeout(Duration::from_millis(800)).is_err(), "B heard more");
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
+}
+
+#[test]
+fn ipv6_peers_can_connect() {
+    // (EMBER fix) a non-local endpoint bound 0.0.0.0 only: IPv6 peers were unreachable
+    let a = device_ex("A6", true, false);
+    let b = device_ex("B6", true, false);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("v6.txt");
+    std::fs::write(&file, b"over ip6").unwrap();
+    let addr6 = format!("[::1]:{}", b.nearby.port());
+    let t = a.nearby.send_to_address(addr6, vec![file.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked over IPv6") };
+    let dest = tempfile::tempdir().unwrap();
+    b.nearby.accept(offer.id, dest.path().to_string_lossy().into());
+    let Ev::Finished(bt, br) = next(&b.events) else { panic!("B did not finish") };
+    assert_eq!(bt, offer.transfer);
+    assert!(br.ok, "{br:?}");
+    let Ev::Finished(at, ar) = next(&a.events) else { panic!("A did not finish") };
+    assert_eq!(at, t);
+    assert!(ar.ok, "{ar:?}");
+    assert_eq!(std::fs::read(dest.path().join("v6.txt")).unwrap(), b"over ip6");
 }
