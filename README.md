@@ -208,7 +208,7 @@ All numbers: one machine (Ryzen 7 9800X3D, NVMe SSD, Windows 11), November 2026.
   apps, files, bookmarks and Windows' settings.
 - **Windows.** Optionally the default file manager, including <kbd>Win</kbd>+<kbd>E</kbd> and other
   apps' Open and Save dialogs.
-- **49 languages**, following the system's.
+- **46 languages on Windows** (49 on macOS), following the system's.
 
 <details>
 <summary><b>Every feature in detail</b></summary>
@@ -261,10 +261,12 @@ for good and nothing is overwritten. Rules that run by themselves are off by def
 bookmarks and Windows' settings pages. What you open often comes first, and what you chose for the
 same letters before is the first row.
 
-**Languages.** 49 of them, following the system's display language (or pick one in Settings ›
-General). The interface is written in Turkish and English; the other languages started from the Files
-community's wording and are machine-translated from there on. Right-to-left names and text read right
-to left (thanks to @ialhabbal); the interface itself is not mirrored yet. Corrections are welcome:
+**Languages.** 46 of them in the Windows picker, following the system's display language (or pick
+one in Settings › General); macOS offers all 49. The interface is written in Turkish and English; the
+other languages started from the Files community's wording and are machine-translated from there on.
+Right-to-left names and text read right to left (thanks to @ialhabbal); the interface itself is not
+mirrored yet, and Arabic, Hebrew and Persian are not yet offered on Windows, so those systems fall
+back to English there. Corrections are welcome:
 each language is one JSON file in `crates/rf-app/locales/`.
 
 </details>

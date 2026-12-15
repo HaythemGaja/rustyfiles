@@ -539,3 +539,179 @@ tested on a real network beyond loopback; no emulator was started.
 `rustdecoder`: `decoder.rs`, `dnx.rs`, `dpb.rs`, `flac.rs`, `h264.rs`,
 `h264_dpb.rs`, `hevc.rs`.
 Plus this file. No commit, no push, no remote touched.
+
+---
+
+## Ember third pass (targeted) — 2026-12-15
+
+Scope, at the owner's order: clean-checkout buildability, README accuracy, and
+security in archive extraction and the nearby (Ferry) transfer only. The two
+sections above were read and not redone. Every fix below was proven with a new
+test first, except where the note says why that was not possible on this
+machine. Baseline at the start of this pass (Linux, in-tree): `rf-archive`
+77 passed / 1 ignored, `rf-core` 417 passed / 57 ignored, `rf-nearby` lib 15
+passed, loopback 9 passed, `rustdecoder` lib 66 passed (the second pass's
+end state).
+
+### Clean-checkout buildability
+
+No defect found in the tree as-is, and no change made for this theme. A copy
+of the tree with no `target/` folder was built and tested from scratch
+(`/tmp` copy, removed after): `cargo test -p rf-core -p rf-archive
+-p rf-nearby -p rustdecoder --lib` passed with `rf-archive` 77 passed /
+1 ignored, `rf-core` 417 passed / 57 ignored, `rf-nearby` lib 17 passed (the
+two new tests below), `rustdecoder` lib 66 passed; a follow-up
+`cargo test -p rf-nearby` in the same copy gave loopback 9 passed. 0 failed
+everywhere. `Cargo.lock` in the tree (dated 2026-12-14) was not modified by
+any of these runs. Plainly: a bare `cargo test --workspace` on this Linux
+machine was not run to completion and is not expected to pass here —
+`rf-win`, `rf-app`, `rf-dialog`, `rf-shellguard`, `rf-player` and
+`tools/gpustress` are Windows-only members (unconditional `windows`
+dependencies), the README's build-from-source section is Windows-only
+(Visual Studio Build Tools, `scripts\install.ps1`, whose `-Default` and
+`-Uninstall` switches were checked and do exist), and CI
+(`.github/workflows/ci.yml`) runs `cargo test --workspace` on
+`windows-latest`. That is the first and second passes' unverified-Windows
+position, unchanged.
+
+### rf-nearby (Ferry) — security
+
+- **T1. A claimed mtime past the platform's range panicked the receiver.**
+  `keep_attributes` computed `UNIX_EPOCH + Duration::from_millis(ms)`
+  unchecked, with `ms` taken verbatim from the peer's offer item.
+  `i64::MAX` milliseconds is about 9e22 100-ns ticks, far past the
+  `u64` FILETIME range Windows `SystemTime` is built on, so the addition
+  panics there — and the workspace release profile sets `panic = "abort"`,
+  which turns that panic into a process abort. Reachable by any LAN peer
+  whose offer the user accepts (or a trusted device under auto-accept):
+  one crafted item with `mtime = i64::MAX` and otherwise valid bytes.
+  Fixed in `transfer.rs`: `checked_add`, and an out-of-range time is simply
+  not kept (the file itself is kept). Pinned by
+  `an_absurd_mtime_does_not_break_a_received_file`. Plainly: the pre-fix
+  panic was **not** reproduced on this machine — Linux `SystemTime` is a
+  `timespec` with an i64-seconds range, the pre-fix test passes here both
+  ways (the huge time is constructed, then `set_modified` fails and is
+  logged), so the Windows panic rests on the range arithmetic above, the
+  same basis as the first pass's D1 note. The identical unchecked-addition
+  pattern was fixed the same way in the first pass (A2, tar mtime).
+- **T2. The offer's top-level names were collected quadratically, before
+  the user was asked.** `receive` built `Offer.names` with a linear
+  `contains` scan per item: an offer of 120,000 distinct top-level names
+  (a few MB of JSON inside the 64 MiB frame cap) kept the receive task on
+  ~7e9 short-string comparisons before any prompt could appear — a LAN
+  peer burns a receiver core for tens of seconds with no user interaction
+  needed. Legitimate offers are unaffected either way (one folder is one
+  top-level name). Fixed in `transfer.rs`: membership is now a `HashSet`
+  beside the order-preserving `Vec`; the resulting names are identical.
+  Pinned by `a_huge_offer_is_answered_promptly`; pre-fix it was red with
+  `Elapsed` against a 10-second answer deadline, post-fix the same offer
+  is answered at once.
+
+No other nearby defect cleared the bar. Re-read this pass: `proto::safe_parts`
+/ `local_name` (backslash, drive, device-name and trailing-dot spellings
+cannot leave the destination on either platform family), the staging /
+resume / hash-verify / rename flow in `transfer.rs`, link items
+(`link_stays_inside` holds lexically, including chains, because each link is
+checked against the top-level item it came with and links are created only
+after every file has verified), the sender's `collect` (links are sent as
+links, never followed), pairing (exporter code, both-sides confirm, 180 s
+decision bound), `tls.rs` (any-cert acceptance is by design; worth is
+decided by fingerprint/pairing) and `discovery.rs` parsing (no panics on odd
+advertisements; the peer cap from the second pass still bounds the list).
+The private key file is already written `0o600` on Unix.
+
+### rf-archive — security
+
+No new defect cleared the bar; no archive code was changed. Every extraction
+route was re-read end to end: the `Extractor` (zip-crate fallback, 7z
+fallback, tar large files, single-file, ISO/UDF), the rarchive sink in
+`own.rs` (ZIP, 7z and RAR through rarchive), the tar small-file pool in
+`parwrite.rs`, and `rar.rs`. All of them sanitize the member name lexically
+(both separators split, absolute / `..` / `:` / NUL / dot-only components
+refused), run `ensure_contained` against the canonical destination, create
+missing parents only under that check, and write with `create_new` under a
+free name, as the first pass left them. Archive-carried links are never
+created: zip symlinks (zip crate `is_symlink`, rarchive unix-mode check),
+7z reparse points, tar symlink/hardlink entries and rarchive `is_link`
+members are all skipped, and ISO walks only files and folders — so an
+archive alone still cannot plant a link for a later entry to write through.
+Compress-side `collect` likewise skips symlinks/reparse points, so a folder
+cannot smuggle outside files into an archive through a link inside it.
+Unverified, plainly: `ensure_contained` detects reparse points through
+std's `file_type().is_symlink()`; whether that covers Windows junctions on
+every std version could not be checked on this Linux machine (no std source
+component installed, no Windows run), and the check-then-write race against
+a local attacker planting a link mid-extraction remains as the first pass
+stated it.
+
+### README accuracy
+
+- **The Windows language count was wrong.** README.md claimed 49 languages
+  following the system's, twice. The Windows picker offers `Lang::all()`:
+  Turkish and English plus the locale files minus the three right-to-left
+  ones — 46 in all — and `match_tag` maps an Arabic/Hebrew/Persian system
+  to English (pinned by the existing `codes_round_trip_and_windows_tags_match`
+  test: `match_tag("ar-SA") == Lang::En`). macOS genuinely offers 49,
+  right-to-left included (`macos/Sources/RustyFiles/Settings.swift`), so
+  the macOS sentence stands. Fixed in `README.md` only: the feature bullet
+  now reads "46 languages on Windows (49 on macOS)", and the Languages
+  paragraph states the Windows count, the macOS count, and that Arabic,
+  Hebrew and Persian are not yet offered on Windows. The ten translated
+  READMEs still carry the 49 claim for Windows; correcting those needs a
+  translator pass and is listed under found-not-fixed.
+- Checked and correct, no change: `RUSTYFILES_FRAME_LOG` is real (read by
+  the pinned GPUI fork's hybrid renderer and set by
+  `tools/hybrid-bench.ps1`), as are the other documented environment
+  variables; `scripts\install.ps1` has the documented `-Default` and
+  `-Uninstall` switches; `crates/rf-win/examples/copybench.rs` exists;
+  received files are marked downloaded (`mark_downloaded` in
+  `rf-app/src/ferry.rs`), pairing shows the exporter six-digit code, and a
+  broken transfer resumes (loopback test). `docs/nearby-protocol.md`
+  agrees with the code on frame size and path refusal rules.
+
+### Found, not fixed
+
+- **Sender-side resume-length sum.** In `send_inner` the receiver's
+  `resume` lengths are summed with a plain `sum::<u64>()`. A hostile
+  receiver answering an offer the user sent it with several `u64::MAX`
+  resume values overflows that sum: a panic in dev builds, a wrap in
+  release. Impact is small — per-file offsets are clamped to each file's
+  size and the wrapped total is clamped to the offer total, so no wrong
+  file is sent or kept; the worst case is a dead send task in a dev build
+  or wrong progress in release. Left: pinning it needs a raw QUIC server
+  harness the tree does not have, and the device was chosen by the user.
+- **Translated READMEs still say 49 languages for Windows** (ten files).
+  The English README is fixed; the translations need their own pass.
+- Restated from earlier passes, unchanged: the rf-nearby
+  spawn-per-connection item (no cap on the accept loop; the new timeouts
+  and caps bound each task and the advertisement list, not the count of
+  connections — a rotating-identity flood also grows the speed-test
+  per-peer timestamp map slowly), and everything Windows/macOS-only being
+  unverified on this Linux machine.
+
+### Tests (exact)
+
+Baseline (start of this pass) → after, this machine, `cargo test` debug:
+
+| crate | baseline | after |
+|---|---|---|
+| rf-archive lib | 77 passed, 1 ignored | 77 passed, 1 ignored |
+| rf-core lib | 417 passed, 57 ignored | 417 passed, 57 ignored |
+| rf-nearby lib | 15 passed | **17 passed** |
+| rf-nearby loopback | 9 passed | 9 passed |
+| rustdecoder lib | 66 passed | 66 passed |
+
+New tests: 2 functions in `rf-nearby` (T1, T2). The "after" numbers are from
+the clean-copy run described above (lib suites) and the in-tree
+`cargo test -p rf-nearby` run (loopback 9 passed; the same loopback suite
+also passed in the clean copy). Not run: bare `cargo test --workspace`
+(Windows-only members on Linux, see above), `rf-app`/`rf-win`/`rf-player`/
+`rf-dialog`/`rf-shellguard` and all macOS code (no such toolchain here),
+anything on a real network beyond loopback. No emulator was started.
+
+### Files changed (third pass)
+
+`rf-nearby`: `src/transfer.rs` (T1 checked mtime, T2 names set, 2 tests).
+`README.md`: the two Windows language claims. Plus this file. No other file
+was changed, nothing was deleted, and no layout or content was redesigned.
+No commit, no push, no remote touched.

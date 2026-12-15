@@ -327,9 +327,10 @@ async fn receive(
     }
     // the destination: a trusted device's files go straight to the inbox when the app says so; everything else is asked
     let mut names: Vec<String> = Vec::new();
+    let mut seen_tops: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in &items {
         let top = i.path.split('/').next().unwrap_or_default().to_string();
-        if !names.contains(&top) {
+        if seen_tops.insert(top.clone()) {
             names.push(top);
         }
     }
@@ -585,8 +586,11 @@ fn free_name(dest: &Path, name: &str) -> String {
 fn keep_attributes(target: &Path, item: &Item) {
     if let Some(ms) = item.mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
+        // (a claimed time past the platform's range must not panic the addition:
+        // on Windows the sum overflows FILETIME and panics, which the release
+        // profile turns into a process abort; such a time is simply not kept)
+        && let Some(when) = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64))
     {
-        let when = std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
         if let Err(e) = f.set_modified(when) {
             log::info!("nearby: cannot set the time of {}: {e}", target.display());
         }
@@ -1113,6 +1117,54 @@ mod tests {
         proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
         let answer: Answer = proto::read_frame(&mut recv).await.expect("an answer, not a dead connection");
         assert!(!answer.accept, "an offer whose sizes overflow u64 must be declined");
+    }
+
+    #[tokio::test]
+    async fn an_absurd_mtime_does_not_break_a_received_file() {
+        // (third pass) `keep_attributes` added the peer-claimed mtime to UNIX_EPOCH unchecked:
+        // i64::MAX milliseconds is ~9e22 100-ns ticks, past Windows' FILETIME range, so the
+        // addition panics there (and the release profile aborts on panic). On Linux the same
+        // addition merely yields a huge time whose set_modified then fails, so this test is
+        // green both ways here; the pre-fix Windows panic is by the arithmetic in the note.
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let items = vec![Item { path: "f.bin".into(), size: 5, mtime: Some(i64::MAX), ..Default::default() }];
+        proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
+        let answer: Answer = proto::read_frame(&mut recv).await.unwrap();
+        assert!(answer.accept);
+        let mut uni = conn.open_uni().await.unwrap();
+        proto::write_frame(&mut uni, &FileHeader { index: 0, offset: 0 }).await.unwrap();
+        uni.write_all(b"hello").await.unwrap();
+        uni.finish().unwrap();
+        let done = Done { hashes: vec![blake3::hash(b"hello").to_hex().to_string()] };
+        proto::write_frame(&mut send, &done).await.unwrap();
+        let outcome: Outcome = tokio::time::timeout(Duration::from_secs(20), proto::read_frame(&mut recv)).await.expect("an outcome").unwrap();
+        assert!(outcome.ok, "a file whose claimed mtime is absurd must still be kept: {outcome:?}");
+        assert_eq!(std::fs::read(dev.dest.path().join("f.bin")).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_huge_offer_is_answered_promptly() {
+        // (third pass) the receiver collected the offer's top-level names with a linear
+        // `contains` per item before ever asking the user: an offer of 120k distinct
+        // top-level names (a few MB of JSON) kept the receive task busy for tens of seconds
+        // doing ~7e9 string comparisons. The answer to a well-formed offer is due at once.
+        let dev = raw_device();
+        let addr: SocketAddr = format!("127.0.0.1:{}", dev.nearby.port()).parse().unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let (_ep, conn, me) = raw_conn(addr, cdir.path()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let items: Vec<Item> = (0..120_000).map(|i| Item { path: format!("f{i}.bin"), ..Default::default() }).collect();
+        proto::write_frame(&mut send, &hello(&me.id, items)).await.unwrap();
+        let answer: Answer = tokio::time::timeout(Duration::from_secs(10), proto::read_frame(&mut recv))
+            .await
+            .expect("the offer must be answered promptly, not after a quadratic names scan")
+            .unwrap();
+        assert!(answer.accept);
+        conn.close(0u32.into(), b"done");
     }
 
     #[tokio::test]
