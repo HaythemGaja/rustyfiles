@@ -165,7 +165,8 @@ impl Dpb {
         if sps.max_latency_increase_plus1 == 0 {
             return false;
         }
-        let limit = sps.max_num_reorder_pics as u32 + sps.max_latency_increase_plus1 - 1;
+        // the latency is an unbounded ue value near u32::MAX in a crafted SPS: saturate
+        let limit = (sps.max_num_reorder_pics as u32).saturating_add(sps.max_latency_increase_plus1) - 1;
         self.pics.iter().any(|p| p.needed_for_output && p.latency >= limit)
     }
 
@@ -361,6 +362,16 @@ mod tests {
 
     fn kind(t: u8) -> PicKind {
         PicKind { nal_unit_type: t, temporal_id: 0 }
+    }
+
+    #[test]
+    fn a_huge_latency_limit_does_not_overflow() {
+        // (second pass) reorder + latency - 1 overflowed u32 when the (unbounded ue)
+        // latency sat at the top of the range: panic in debug, a wrapped tiny limit in release
+        let mut s = sps();
+        s.max_num_reorder_pics = 15;
+        s.max_latency_increase_plus1 = u32::MAX;
+        assert!(!Dpb::new(6).latency_exceeded(&s), "an effectively infinite limit is never exceeded");
     }
 
     #[test]

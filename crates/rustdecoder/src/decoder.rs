@@ -62,7 +62,8 @@ pub fn display_size(width: u32, height: u32, container: Option<(u32, u32)>, sar:
         _ if sar.0 > 0 && sar.1 > 0 => sar,
         _ => (1, 1),
     };
-    (((width as u64 * n as u64 + d as u64 / 2) / d as u64).max(1) as u32, height)
+    // a huge aspect numerator saturates at u32::MAX instead of wrapping the width to 0
+    ((((width as u64 * n as u64 + d as u64 / 2) / d as u64).max(1).min(u32::MAX as u64)) as u32, height)
 }
 
 struct Pending {
@@ -365,5 +366,19 @@ impl HevcDecoder {
         let sps = sps.clone();
         self.dpb.finish_picture(surface, started.poc, p.pts, p.sh.pic_output, &sps);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::display_size;
+
+    #[test]
+    fn a_huge_aspect_ratio_saturates_the_display_width() {
+        // (second pass) the scaled width was computed in u64 then cast to u32 unchecked:
+        // a container aspect of (2^24, 1) at width 16384 wrapped the display width to 0
+        assert_eq!(display_size(16384, 1080, Some((16_777_216, 1)), (0, 0)), (u32::MAX, 1080));
+        assert_eq!(display_size(1920, 1080, Some((4, 3)), (0, 0)), (2560, 1080));
+        assert_eq!(display_size(1920, 1080, None, (0, 0)), (1920, 1080));
     }
 }

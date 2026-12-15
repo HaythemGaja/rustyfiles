@@ -264,22 +264,24 @@ impl Dpb {
                 }
                 let mut expected = 0i32;
                 if abs > 0 {
-                    let per_cycle: i32 = sps.offset_for_ref_frame.iter().sum();
+                    // the offsets are unbounded se() values: the cycle arithmetic wraps
+                    // (as release builds always did) instead of overflowing on a crafted SPS
+                    let per_cycle: i32 = sps.offset_for_ref_frame.iter().fold(0i32, |a, &o| a.wrapping_add(o));
                     let cycle = (abs - 1) / n;
                     let in_cycle = ((abs - 1) % n) as usize;
-                    expected = cycle * per_cycle + sps.offset_for_ref_frame[..=in_cycle].iter().sum::<i32>();
+                    expected = cycle.wrapping_mul(per_cycle).wrapping_add(sps.offset_for_ref_frame[..=in_cycle].iter().fold(0i32, |a, &o| a.wrapping_add(o)));
                 }
                 if sh.nal_ref_idc == 0 {
-                    expected += sps.offset_for_non_ref_pic;
+                    expected = expected.wrapping_add(sps.offset_for_non_ref_pic);
                 }
                 if !sh.field_pic {
-                    let top = expected + sh.delta_poc[0];
-                    (top, top + sps.offset_for_top_to_bottom_field + sh.delta_poc[1], 0)
+                    let top = expected.wrapping_add(sh.delta_poc[0]);
+                    (top, top.wrapping_add(sps.offset_for_top_to_bottom_field).wrapping_add(sh.delta_poc[1]), 0)
                 } else if sh.bottom_field {
-                    let b = expected + sps.offset_for_top_to_bottom_field + sh.delta_poc[0];
+                    let b = expected.wrapping_add(sps.offset_for_top_to_bottom_field).wrapping_add(sh.delta_poc[0]);
                     (b, b, 0)
                 } else {
-                    let t = expected + sh.delta_poc[0];
+                    let t = expected.wrapping_add(sh.delta_poc[0]);
                     (t, t, 0)
                 }
             }
@@ -306,15 +308,15 @@ impl Dpb {
     /// Resolves a picNumX of a short-term picture to what it names (8.2.4.1, 8.2.5.4): a field
     /// (picNum 2 * FrameNumWrap + 1 for the parity of the current field, 2 * FrameNumWrap for the
     /// other) or a frame whose fields are both short-term.
-    fn find_short(&self, x: i32, field: bool, cur: usize, wrap: &dyn Fn(&Pic) -> i32) -> Option<(usize, Sel)> {
+    fn find_short(&self, x: i64, field: bool, cur: usize, wrap: &dyn Fn(&Pic) -> i32) -> Option<(usize, Sel)> {
         for (i, p) in self.pics.iter().enumerate() {
             if field {
                 for f in 0..2 {
-                    if p.marks[f] == RefMark::Short && 2 * wrap(p) + (f == cur) as i32 == x {
+                    if p.marks[f] == RefMark::Short && 2 * wrap(p) as i64 + (f == cur) as i64 == x {
                         return Some((i, Sel::Field(f)));
                     }
                 }
-            } else if p.marks == [RefMark::Short; 2] && wrap(p) == x {
+            } else if p.marks == [RefMark::Short; 2] && wrap(p) as i64 == x {
                 return Some((i, Sel::Frame));
             }
         }
@@ -326,7 +328,7 @@ impl Dpb {
         for (i, p) in self.pics.iter().enumerate() {
             if field {
                 for f in 0..2 {
-                    if p.marks[f] == RefMark::Long && 2 * p.long_idx + (f == cur) as u32 == n {
+                    if p.marks[f] == RefMark::Long && 2 * p.long_idx as u64 + (f == cur) as u64 == n as u64 {
                         return Some((i, Sel::Field(f)));
                     }
                 }
@@ -373,7 +375,7 @@ impl Dpb {
                 for op in &sh.mmco {
                     match *op {
                         Mmco::ShortUnused { diff_minus1 } => {
-                            let x = curr_pic_num - (diff_minus1 as i32 + 1);
+                            let x = curr_pic_num as i64 - (diff_minus1 as i64 + 1);
                             if let Some((i, sel)) = self.find_short(x, field, cur, &wrap) {
                                 self.pics[i].set_marks(sel, RefMark::Unused);
                             }
@@ -384,7 +386,7 @@ impl Dpb {
                             }
                         }
                         Mmco::ShortToLong { diff_minus1, long_term_frame_idx } => {
-                            let x = curr_pic_num - (diff_minus1 as i32 + 1);
+                            let x = curr_pic_num as i64 - (diff_minus1 as i64 + 1);
                             let target = self.find_short(x, field, cur, &wrap);
                             // an index in use by another frame (or by a field that is not the
                             // sibling of the target) is freed
@@ -400,7 +402,8 @@ impl Dpb {
                         }
                         Mmco::MaxLongIdx { plus1 } => {
                             for p in &mut self.pics {
-                                if p.long_idx + 1 > plus1 {
+                                // long_idx + 1 > plus1, without the overflow at u32::MAX
+                                if p.long_idx >= plus1 {
                                     p.drop_marked(RefMark::Long);
                                 }
                             }
@@ -553,6 +556,55 @@ mod tests {
             out.push(f.poc);
             d.release_held();
         }
+    }
+
+    #[test]
+    fn a_huge_mmco_difference_does_not_overflow() {
+        // (second pass) diff_minus1 near i32::MAX: `diff_minus1 as i32 + 1` panicked in debug
+        let sps = sps();
+        let mut d = Dpb::new(8);
+        let mut out = Vec::new();
+        run(&mut d, &sps, &hdr(true, 3, 0, 0), &mut out);
+        let mut sh = hdr(false, 2, 1, 2);
+        sh.adaptive_marking = true;
+        sh.mmco = vec![Mmco::ShortUnused { diff_minus1: 2_147_483_647 }];
+        run(&mut d, &sps, &sh, &mut out); // the named picture simply is not there
+    }
+
+    #[test]
+    fn a_huge_poc_cycle_sum_does_not_overflow() {
+        // (second pass) the type-1 POC cycle summed i32 offsets unchecked: two of i32::MAX
+        // panicked before the picture-size checks ever ran
+        let mut s2 = sps();
+        s2.poc_type = 1;
+        s2.delta_pic_order_always_zero = false;
+        s2.offset_for_ref_frame = vec![i32::MAX, i32::MAX];
+        let mut d = Dpb::new(8);
+        let mut out = Vec::new();
+        run(&mut d, &s2, &hdr(true, 3, 0, 0), &mut out);
+        run(&mut d, &s2, &hdr(false, 2, 1, 0), &mut out);
+    }
+
+    #[test]
+    fn a_max_long_term_index_does_not_overflow_the_marking() {
+        // (second pass) an index of u32::MAX: `long_idx + 1` and `2 * long_idx` overflowed
+        let sps = sps();
+        let mut d = Dpb::new(8);
+        let mut out = Vec::new();
+        run(&mut d, &sps, &hdr(true, 3, 0, 0), &mut out);
+        let mut sh = hdr(false, 2, 1, 2);
+        sh.adaptive_marking = true;
+        sh.mmco = vec![Mmco::CurrentToLong { long_term_frame_idx: u32::MAX }];
+        run(&mut d, &sps, &sh, &mut out);
+        let mut sh = hdr(false, 2, 2, 4);
+        sh.adaptive_marking = true;
+        sh.mmco = vec![Mmco::MaxLongIdx { plus1: 2 }];
+        run(&mut d, &sps, &sh, &mut out);
+        let mut sh = hdr(false, 2, 3, 6);
+        sh.field_pic = true;
+        sh.adaptive_marking = true;
+        sh.mmco = vec![Mmco::LongUnused { long_term_pic_num: 5 }];
+        run(&mut d, &sps, &sh, &mut out);
     }
 
     #[test]

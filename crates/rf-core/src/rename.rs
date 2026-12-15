@@ -170,7 +170,21 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::TrailingDotSpace);
     }
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    // Windows also reserves the superscript spellings (COM¹ is COM1), as `windows_safe` in rf-archive does
+    let base: String = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase()
+        .chars()
+        .map(|c| match c {
+            '\u{00b9}' => '1',
+            '\u{00b2}' => '2',
+            '\u{00b3}' => '3',
+            c => c,
+        })
+        .collect();
     if RESERVED.contains(&base.as_str()) {
         return Err(RenameError::Reserved);
     }
@@ -362,6 +376,15 @@ mod tests {
     }
     fn st(a: &str, b: &str) -> Step {
         Step { from: a.into(), to: b.into() }
+    }
+
+    #[test]
+    fn superscript_device_names_are_reserved_too() {
+        // (second pass) Windows treats COM¹ as COM1; `validate` missed the superscript forms
+        // that `windows_safe` in rf-archive already refuses
+        assert_eq!(validate("COM\u{00b9}.txt"), Err(RenameError::Reserved));
+        assert_eq!(validate("lpt\u{00b3}"), Err(RenameError::Reserved));
+        assert_eq!(validate("compute\u{00b9}.txt"), Ok(()));
     }
 
     #[test]

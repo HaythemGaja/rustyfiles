@@ -238,7 +238,9 @@ pub fn plan(position: Position, picture: Size, monitor: Rect, virtual_screen: Re
             let (ry0, ry1) = (monitor.top - virtual_screen.top, monitor.bottom - virtual_screen.top);
             let (x0, x1) = (edge(rx0, vw, cw, crop.left), edge(rx1, vw, cw, crop.left));
             let (y0, y1) = (edge(ry0, vh, ch, crop.top), edge(ry1, vh, ch, crop.top));
-            let src = Rect::new(x0, y0, x1.max(x0 + 1), y1.max(y0 + 1));
+            // each edge rounds on its own, so a narrow monitor's left edge can land on the
+            // crop's right edge: keep the source inside the crop (and so the picture)
+            let src = Rect::new(x0.min(crop.right - 1), y0.min(crop.bottom - 1), x1.max(x0 + 1).min(crop.right), y1.max(y0 + 1).min(crop.bottom));
             Plan { target, src, dst: whole_dst, bars: Vec::new(), tile: None }
         }
     }
@@ -260,6 +262,23 @@ mod tests {
 
     fn one(position: Position, pw: u32, ph: u32, monitor: Rect) -> Plan {
         plan(position, Size::new(pw, ph), monitor, monitor, TileAnchor::VirtualScreen)
+    }
+
+    #[test]
+    fn span_source_rects_stay_inside_the_picture() {
+        // (second pass) each span edge is rounded on its own: a narrow last monitor's left
+        // edge can round up to the crop's right edge, and the at-least-one-pixel guard then
+        // pushed the source one pixel past the picture
+        let plans = plan_all(Position::Span, Size::new(3, 1), &[Rect::new(0, 0, 4800, 1080), Rect::new(4800, 0, 5280, 1080)], TileAnchor::VirtualScreen);
+        for p in &plans {
+            assert!(p.src.left >= 0 && p.src.right <= 3 && p.src.top >= 0 && p.src.bottom <= 1, "{:?}", p.src);
+            assert!(!p.src.is_empty(), "{:?}", p.src);
+        }
+        // and the scanner's 1-pixel-wide picture over two monitors
+        let plans = plan_all(Position::Span, Size::new(1, 10000), &[Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 5280, 1080)], TileAnchor::VirtualScreen);
+        for p in &plans {
+            assert!(p.src.left >= 0 && p.src.right <= 1 && p.src.top >= 0 && p.src.bottom <= 10000, "{:?}", p.src);
+        }
     }
 
     #[test]

@@ -170,7 +170,8 @@ impl Seek for VolumeReader {
         if new < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negatif konum"));
         }
-        self.pos = new as u64;
+        // a position past the end is legal (reads return 0); saturate instead of wrapping
+        self.pos = new.min(u64::MAX as i128) as u64;
         Ok(self.pos)
     }
 }
@@ -187,9 +188,9 @@ pub fn open_source(path: &Path) -> io::Result<Box<dyn ReadSeek>> {
 /// Total size of the archive on disk (sum of all parts for a split set).
 pub fn source_len(path: &Path) -> io::Result<u64> {
     if is_first_part(path) {
-        let mut t = 0;
+        let mut t = 0u64;
         for p in volume_set(path) {
-            t += std::fs::metadata(p)?.len();
+            t = t.saturating_add(std::fs::metadata(p)?.len());
         }
         return Ok(t);
     }

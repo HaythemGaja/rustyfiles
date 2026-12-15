@@ -135,9 +135,10 @@ pub fn observed_pitch(raw: &[RawPosition]) -> Option<(u32, u32)> {
     fn step(mut v: Vec<i32>) -> Option<u32> {
         v.sort_unstable();
         v.dedup();
-        let mut count: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+        // differences in i64: two points at the i32 extremes are a full u32 apart
+        let mut count: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
         for w in v.windows(2) {
-            *count.entry(w[1] - w[0]).or_default() += 1;
+            *count.entry(w[1] as i64 - w[0] as i64).or_default() += 1;
         }
         // (the most common step; of equally common ones the smallest, which is the pitch and not a multiple of it)
         count.into_iter().max_by_key(|&(d, n)| (n, -d)).map(|(d, _)| d as u32)
@@ -176,6 +177,8 @@ mod tests {
         // one column: no step across to read
         assert_eq!(observed_pitch(&[at(13, 2), at(13, 101)]), None);
         assert_eq!(observed_pitch(&[]), None);
+        // (second pass) points at the i32 extremes: their difference needs i64 to hold
+        assert_eq!(observed_pitch(&[at(i32::MIN, 0), at(i32::MAX, 10)]), Some((u32::MAX, 10)));
     }
     use crate::desktop::geom::Size;
     use crate::desktop::store::Store;

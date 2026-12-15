@@ -81,11 +81,22 @@ mod portable {
     use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 
     /// DOS local time fields -> `SystemTime` (UTC based). In the hour a DST change repeats,
-    /// the earlier instant wins, like Windows.
+    /// the earlier instant wins, like Windows. A wall time that does not exist (the
+    /// spring-forward gap) is stepped forward to the first real one instead of losing the
+    /// entry's time.
     pub fn dos_local_to_systemtime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime> {
         let naive = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32)?.and_hms_opt(h as u32, mi as u32, s as u32)?;
-        let local = Local.from_local_datetime(&naive).earliest()?;
-        Some(local.into())
+        if let Some(local) = Local.from_local_datetime(&naive).earliest() {
+            return Some(local.into());
+        }
+        let mut t = naive;
+        for _ in 0..25 {
+            t += chrono::Duration::hours(1);
+            if let Some(local) = Local.from_local_datetime(&t).earliest() {
+                return Some(local.into());
+            }
+        }
+        None
     }
 
     /// `SystemTime` -> local (year, month, day, hour, minute, second).
@@ -93,5 +104,25 @@ mod portable {
         let l: DateTime<Local> = t.into();
         let y = u16::try_from(l.year()).ok()?;
         Some((y, l.month() as u8, l.day() as u8, l.hour() as u8, l.minute() as u8, l.second() as u8))
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use chrono::{Local, NaiveDate, TimeZone, Timelike};
+
+    #[test]
+    fn a_nonexistent_local_time_still_gets_a_time() {
+        // (second pass) 02:30 on a spring-forward day does not exist; converting it used to
+        // return None and the entry lost its time. Real under a DST zone
+        // (TZ=Europe/Berlin cargo test -p rf-archive); under a fixed zone there is no gap.
+        let gap = NaiveDate::from_ymd_opt(2024, 3, 31).unwrap().and_hms_opt(2, 30, 0).unwrap();
+        if !matches!(Local.from_local_datetime(&gap), chrono::LocalResult::None) {
+            return;
+        }
+        let got = dos_local_to_systemtime(2024, 3, 31, 2, 30, 0).expect("a gap time still maps to an instant");
+        let back: chrono::DateTime<Local> = got.into();
+        assert_eq!((back.hour(), back.minute()), (3, 30), "stepped forward out of the gap");
     }
 }

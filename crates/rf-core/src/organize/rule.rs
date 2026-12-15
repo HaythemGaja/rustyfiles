@@ -367,6 +367,15 @@ impl Rule {
                 if folder.components().any(|c| matches!(c, Component::ParentDir)) {
                     return Err(RuleProblem::BadTemplate);
                 }
+                // a plain folder's components are names too, like a template's: `D:\con`
+                // or a `|` in a component is not a folder anything can be sent into
+                for c in folder.components() {
+                    if let Component::Normal(n) = c
+                        && rename::validate(trim_name(&n.to_string_lossy())).is_err()
+                    {
+                        return Err(RuleProblem::BadTemplate);
+                    }
+                }
             }
             Action::MoveToTemplate { template } => {
                 if template.trim().is_empty() {
@@ -550,6 +559,14 @@ mod tests {
         let mut r = ok.clone();
         r.action = Action::MoveTo { folder: PathBuf::new() };
         assert_eq!(r.validate(), Err(RuleProblem::NoDestination));
+        // (second pass) a plain MoveTo folder's components are checked like template ones:
+        // a device name or an invalid character in a component is a bad destination
+        let mut r = ok.clone();
+        r.action = Action::MoveTo { folder: PathBuf::from(r"D:\con") };
+        assert_eq!(r.validate(), Err(RuleProblem::BadTemplate));
+        let mut r = ok.clone();
+        r.action = Action::MoveTo { folder: PathBuf::from(r"D:\a|b") };
+        assert_eq!(r.validate(), Err(RuleProblem::BadTemplate));
         let mut r = ok;
         r.action = Action::Rename { template: "{foo}".into() };
         assert_eq!(r.validate(), Err(RuleProblem::UnknownVariable("foo".into())));

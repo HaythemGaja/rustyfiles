@@ -447,12 +447,17 @@ impl DnxDecoder {
         out.rows = rows;
         out.stride_y = mb_w * 16;
         out.stride_c = if hdr.chroma_444 { mb_w * 16 } else { mb_w * 8 };
-        out.y.resize(out.stride_y * rows, 0);
-        out.u.resize(out.stride_c * rows, 0);
-        out.v.resize(out.stride_c * rows, 0);
+        // both row-count checks run before any plane is sized from the declared count: a
+        // header can claim far more macroblock rows than its picture has lines
         if (hdr.height as usize) > rows {
             return Err(Error::Invalid("DNx picture taller than its macroblock rows"));
         }
+        if rows > (hdr.height as usize).div_ceil(16) * 16 * fields {
+            return Err(Error::Invalid("DNx row count past the picture height"));
+        }
+        out.y.resize(out.stride_y * rows, 0);
+        out.u.resize(out.stride_c * rows, 0);
+        out.v.resize(out.stride_c * rows, 0);
 
         let mut jobs: Vec<Job> = Vec::new();
         let unit_len = frame.len() / fields;
@@ -462,6 +467,11 @@ impl DnxDecoder {
             let uh = if f == 0 { hdr.clone() } else { parse_header(unit)? };
             if uh.mb_rows != hdr.mb_rows || uh.header_size != hdr.header_size {
                 return Err(Error::Invalid("DNx coding units disagree"));
+            }
+            // field 0's header is the whole frame's, but its unit is only its half: the
+            // scan table sits inside the header, so the header must fit in this unit too
+            if uh.header_size > unit.len() {
+                return Err(Error::Invalid("DNx scan index table"));
             }
             let mut idx = Vec::with_capacity(hdr.mb_rows + 1);
             for i in 0..hdr.mb_rows {
@@ -502,6 +512,42 @@ impl DnxDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(header_size: u32, alpf: u16, spl: u16, interlaced: bool, ns: u16, len: usize) -> Vec<u8> {
+        let mut f = vec![0u8; len];
+        f[0..4].copy_from_slice(&header_size.to_be_bytes());
+        f[4] = 3;
+        f[0x18..0x1A].copy_from_slice(&alpf.to_be_bytes());
+        f[0x1A..0x1C].copy_from_slice(&spl.to_be_bytes());
+        f[0x21] = 0x20;
+        f[0x22] = if interlaced { 4 } else { 0 };
+        f[0x28..0x2C].copy_from_slice(&1235u32.to_be_bytes());
+        f[0x16C..0x16E].copy_from_slice(&ns.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn an_interlaced_first_unit_shorter_than_the_header_is_refused() {
+        // (second pass) field 0's table was read from the whole frame's header_size, but its
+        // unit is only half the frame: be32 past the unit's end panicked on any profile
+        let f = frame(768, 1600, 16, true, 100, 1280);
+        assert!(parse_header(&f).is_ok(), "the header itself parses: only the unit split is wrong");
+        let mut pic = Picture::default();
+        assert!(matches!(DnxDecoder::new(1).decode(&f, &mut pic), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn a_row_count_far_past_the_height_is_refused_before_allocating() {
+        // (second pass) the planes were resized from the declared row count before the height
+        // check: ns=16291 at width 16384 asked for ~8.5 GB before any validation. (Not run
+        // pre-fix: it would have tried the allocation, like D1.)
+        let ns = 16291u16;
+        let header_size = (0x170 + 4 * ns as u32) as usize;
+        let f = frame(header_size as u32, 16, 16384, false, ns, header_size);
+        let mut pic = Picture::default();
+        assert!(matches!(DnxDecoder::new(1).decode(&f, &mut pic), Err(Error::Invalid(_))));
+        assert!(pic.y.is_empty(), "nothing was allocated for the refused picture");
+    }
 
     #[test]
     fn scan_is_a_permutation() {

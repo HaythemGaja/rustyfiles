@@ -589,17 +589,17 @@ pub fn sps(b: &mut BitReader) -> Result<Sps> {
             2 => (2, 1),
             _ => (1, 1),
         };
-        crop.0 = r!(b, ue, "conf_win_left_offset") * sx;
-        crop.1 = r!(b, ue, "conf_win_right_offset") * sx;
-        crop.2 = r!(b, ue, "conf_win_top_offset") * sy;
-        crop.3 = r!(b, ue, "conf_win_bottom_offset") * sy;
+        crop.0 = r!(b, ue, "conf_win_left_offset").checked_mul(sx).ok_or(Error::Invalid("conformance window"))?;
+        crop.1 = r!(b, ue, "conf_win_right_offset").checked_mul(sx).ok_or(Error::Invalid("conformance window"))?;
+        crop.2 = r!(b, ue, "conf_win_top_offset").checked_mul(sy).ok_or(Error::Invalid("conformance window"))?;
+        crop.3 = r!(b, ue, "conf_win_bottom_offset").checked_mul(sy).ok_or(Error::Invalid("conformance window"))?;
     }
-    let bit_depth_luma = r!(b, ue, "bit_depth_luma_minus8") + 8;
-    let bit_depth_chroma = r!(b, ue, "bit_depth_chroma_minus8") + 8;
+    let bit_depth_luma = r!(b, ue, "bit_depth_luma_minus8").checked_add(8).ok_or(Error::Invalid("bit depth"))?;
+    let bit_depth_chroma = r!(b, ue, "bit_depth_chroma_minus8").checked_add(8).ok_or(Error::Invalid("bit depth"))?;
     if bit_depth_luma > 16 || bit_depth_chroma > 16 {
         return Err(Error::Invalid("bit depth"));
     }
-    let log2_max_poc_lsb = r!(b, ue, "log2_max_pic_order_cnt_lsb_minus4") + 4;
+    let log2_max_poc_lsb = r!(b, ue, "log2_max_pic_order_cnt_lsb_minus4").checked_add(4).ok_or(Error::Invalid("log2_max_pic_order_cnt_lsb_minus4"))?;
     if log2_max_poc_lsb > 16 {
         return Err(Error::Invalid("log2_max_pic_order_cnt_lsb_minus4"));
     }
@@ -614,11 +614,13 @@ pub fn sps(b: &mut BitReader) -> Result<Sps> {
     if dpb > 15 || reorder > dpb {
         return Err(Error::Invalid("decoded picture buffer size"));
     }
-    let log2_min_cb_size = r!(b, ue, "log2_min_luma_coding_block_size_minus3") + 3;
+    let log2_min_cb_size = r!(b, ue, "log2_min_luma_coding_block_size_minus3").checked_add(3).ok_or(Error::Invalid("block sizes"))?;
     let log2_diff_max_min_cb_size = r!(b, ue, "log2_diff_max_min_luma_coding_block_size");
-    let log2_min_tb_size = r!(b, ue, "log2_min_luma_transform_block_size_minus2") + 2;
+    let log2_min_tb_size = r!(b, ue, "log2_min_luma_transform_block_size_minus2").checked_add(2).ok_or(Error::Invalid("block sizes"))?;
     let log2_diff_max_min_tb_size = r!(b, ue, "log2_diff_max_min_luma_transform_block_size");
-    if log2_min_cb_size + log2_diff_max_min_cb_size > 6 || log2_min_tb_size + log2_diff_max_min_tb_size > 5 {
+    if log2_min_cb_size.checked_add(log2_diff_max_min_cb_size).map_or(true, |s| s > 6)
+        || log2_min_tb_size.checked_add(log2_diff_max_min_tb_size).map_or(true, |s| s > 5)
+    {
         return Err(Error::Invalid("block sizes"));
     }
     let max_transform_hierarchy_depth_inter = r!(b, ue, "max_transform_hierarchy_depth_inter") as u8;
@@ -632,10 +634,14 @@ pub fn sps(b: &mut BitReader) -> Result<Sps> {
     let sao_enabled = r!(b, flag, "sample_adaptive_offset_enabled_flag");
     let mut pcm = None;
     if r!(b, flag, "pcm_enabled_flag") {
+        let pcm_luma_bits = r!(b, u 4, "pcm_sample_bit_depth_luma_minus1") as u8 + 1;
+        let pcm_chroma_bits = r!(b, u 4, "pcm_sample_bit_depth_chroma_minus1") as u8 + 1;
+        let pcm_min_log2 = r!(b, ue, "log2_min_pcm_luma_coding_block_size_minus3");
+        let pcm_min_log2 = u8::try_from(pcm_min_log2).ok().and_then(|v| v.checked_add(3)).ok_or(Error::Invalid("pcm block size"))?;
         pcm = Some(Pcm {
-            bit_depth_luma: r!(b, u 4, "pcm_sample_bit_depth_luma_minus1") as u8 + 1,
-            bit_depth_chroma: r!(b, u 4, "pcm_sample_bit_depth_chroma_minus1") as u8 + 1,
-            log2_min_size: r!(b, ue, "log2_min_pcm_luma_coding_block_size_minus3") as u8 + 3,
+            bit_depth_luma: pcm_luma_bits,
+            bit_depth_chroma: pcm_chroma_bits,
+            log2_min_size: pcm_min_log2,
             log2_diff_max_min_size: r!(b, ue, "log2_diff_max_min_pcm_luma_coding_block_size") as u8,
             loop_filter_disabled: r!(b, flag, "pcm_loop_filter_disabled_flag"),
         });
@@ -837,10 +843,12 @@ pub fn pps(b: &mut BitReader) -> Result<Pps> {
         let (mut column_widths, mut row_heights) = (Vec::new(), Vec::new());
         if !uniform_spacing {
             for i in 0..cols - 1 {
-                column_widths.push(r!(b, ue, "column_width_minus1[{}]", i) as u16 + 1);
+                let w = r!(b, ue, "column_width_minus1[{}]", i);
+            column_widths.push(w.checked_add(1).and_then(|v| u16::try_from(v).ok()).ok_or(Error::Invalid("tile column width"))?);
             }
             for i in 0..rows - 1 {
-                row_heights.push(r!(b, ue, "row_height_minus1[{}]", i) as u16 + 1);
+                let h = r!(b, ue, "row_height_minus1[{}]", i);
+            row_heights.push(h.checked_add(1).and_then(|v| u16::try_from(v).ok()).ok_or(Error::Invalid("tile row height"))?);
             }
         }
         let loop_filter_across_tiles = r!(b, flag, "loop_filter_across_tiles_enabled_flag");
@@ -862,7 +870,7 @@ pub fn pps(b: &mut BitReader) -> Result<Pps> {
     }
     let scaling_list = if r!(b, flag, "pps_scaling_list_data_present_flag") { Some(ScalingList::read(b)?) } else { None };
     let lists_modification_present = r!(b, flag, "lists_modification_present_flag");
-    let log2_parallel_merge_level = r!(b, ue, "log2_parallel_merge_level_minus2") + 2;
+    let log2_parallel_merge_level = r!(b, ue, "log2_parallel_merge_level_minus2").checked_add(2).ok_or(Error::Invalid("log2_parallel_merge_level_minus2"))?;
     if log2_parallel_merge_level > 6 {
         return Err(Error::Invalid("log2_parallel_merge_level_minus2"));
     }
@@ -875,7 +883,12 @@ pub fn pps(b: &mut BitReader) -> Result<Pps> {
         r!(b, flag, "pps_scc_extension_flag");
         r!(b, u 4, "pps_extension_4bits");
         if range {
-            let log2_max_transform_skip_block_size = if transform_skip_enabled { r!(b, ue, "log2_max_transform_skip_block_size_minus2") as u8 + 2 } else { 2 };
+            let log2_max_transform_skip_block_size = if transform_skip_enabled {
+            let v = r!(b, ue, "log2_max_transform_skip_block_size_minus2");
+            u8::try_from(v).ok().and_then(|x| x.checked_add(2)).ok_or(Error::Invalid("log2_max_transform_skip_block_size_minus2"))?
+        } else {
+            2
+        };
             let cross_component_prediction = r!(b, flag, "cross_component_prediction_enabled_flag");
             let chroma_qp_offset_list_enabled = r!(b, flag, "chroma_qp_offset_list_enabled_flag");
             let (mut depth, mut cb, mut cr) = (0, Vec::new(), Vec::new());
@@ -938,4 +951,221 @@ pub fn pps(b: &mut BitReader) -> Result<Pps> {
         slice_segment_header_extension_present,
         range_extension,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitReader;
+
+    struct W {
+        bytes: Vec<u8>,
+        nbits: usize,
+    }
+
+    impl W {
+        fn new() -> Self {
+            W { bytes: Vec::new(), nbits: 0 }
+        }
+        fn bit(&mut self, b: bool) {
+            self.bits(if b { 1 } else { 0 }, 1);
+        }
+        fn bits(&mut self, v: u64, n: u32) {
+            for i in (0..n).rev() {
+                if self.nbits % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let idx = self.bytes.len() - 1;
+                if (v >> i) & 1 == 1 {
+                    self.bytes[idx] |= 1 << (7 - self.nbits % 8);
+                }
+                self.nbits += 1;
+            }
+        }
+        fn ue(&mut self, v: u64) {
+            let x = v + 1;
+            let zz = 63 - x.leading_zeros();
+            for _ in 0..zz {
+                self.bit(false);
+            }
+            self.bits(x, zz + 1);
+        }
+        fn se(&mut self, v: i64) {
+            self.ue(if v > 0 { (2 * v - 1) as u64 } else { (-2 * v) as u64 });
+        }
+    }
+
+    /// An SPS prefix (no sublayers) up to the conformance window, then the given fields.
+    fn sps_parts(crop: Option<[u64; 4]>, luma_minus8: u64, poc_minus4: u64, cb_minus3: u64, tb_minus2: u64, pcm_log2: Option<u64>) -> Vec<u8> {
+        let mut w = W::new();
+        w.bits(0, 4); // video_parameter_set_id
+        w.bits(0, 3); // max_sub_layers_minus1
+        w.bit(false); // temporal_id_nesting
+        w.bits(0, 2); // profile space
+        w.bit(false); // tier
+        w.bits(1, 5); // profile idc
+        for _ in 0..32 {
+            w.bit(false);
+        }
+        for _ in 0..4 {
+            w.bit(false);
+        }
+        for _ in 0..44 {
+            w.bit(false);
+        }
+        w.bits(120, 8); // level idc
+        w.ue(0); // sps id
+        w.ue(1); // chroma 4:2:0
+        w.ue(1919);
+        w.ue(1079);
+        match crop {
+            Some([l, r, t, b]) => {
+                w.bit(true);
+                w.ue(l);
+                w.ue(r);
+                w.ue(t);
+                w.ue(b);
+            }
+            None => w.bit(false),
+        }
+        w.ue(luma_minus8);
+        w.ue(0); // bit_depth_chroma_minus8
+        w.ue(poc_minus4);
+        w.bit(false); // ordering info present
+        w.ue(0); // dpb
+        w.ue(0); // reorder
+        w.ue(0); // latency
+        w.ue(cb_minus3);
+        w.ue(0); // diff cb
+        w.ue(tb_minus2);
+        w.ue(0); // diff tb
+        w.ue(0); // hierarchy inter
+        w.ue(0); // hierarchy intra
+        w.bit(false); // scaling list enabled
+        w.bit(false); // amp enabled
+        w.bit(false); // sao enabled
+        match pcm_log2 {
+            Some(log2_min) => {
+                w.bit(true);
+                w.bits(0, 4);
+                w.bits(0, 4);
+                w.ue(log2_min);
+                w.ue(0);
+                w.bit(false);
+            }
+            None => w.bit(false),
+        }
+        w.ue(0); // num_short_term_ref_pic_sets
+        w.bit(false); // long term present
+        w.bit(false); // temporal mvp
+        w.bit(false); // strong intra smoothing
+        w.bit(false); // vui present
+        w.bit(false); // extension present
+        w.bytes
+    }
+
+    fn parse_sps(crop: Option<[u64; 4]>, luma: u64, poc: u64, cb: u64, tb: u64, pcm: Option<u64>) -> Result<Sps> {
+        let bytes = sps_parts(crop, luma, poc, cb, tb, pcm);
+        sps(&mut BitReader::new(&bytes))
+    }
+
+    #[test]
+    fn huge_sps_exp_golomb_values_are_refused_not_wrapped() {
+        // (second pass) each of these added to the raw ue() value first and checked after:
+        // at the top of the range the sum wrapped to a small value that passed the check
+        // (panic in debug), or the product overflowed outright
+        assert!(matches!(parse_sps(None, u32::MAX as u64 - 5, 0, 0, 0, None), Err(Error::Invalid("bit depth"))), "luma depth -8 near u32::MAX");
+        assert!(matches!(parse_sps(None, 0, u32::MAX as u64 - 2, 0, 0, None), Err(Error::Invalid("log2_max_pic_order_cnt_lsb_minus4"))), "poc lsb -4 near u32::MAX");
+        assert!(parse_sps(None, 0, 0, u32::MAX as u64 - 1, 0, None).is_err(), "cb size -3 near u32::MAX");
+        assert!(parse_sps(None, 0, 0, 0, u32::MAX as u64 - 1, None).is_err(), "tb size -2 near u32::MAX");
+        assert!(parse_sps(None, 0, 0, 3_000_000_000, 0, Some(0)).is_err(), "cb size and its diff together past u32::MAX");
+    }
+
+    #[test]
+    fn a_crop_past_the_wrap_is_refused() {
+        // (second pass) offset * 2 overflowed u32 before any range check saw it
+        assert!(parse_sps(Some([2_147_483_648, 0, 0, 0]), 0, 0, 0, 0, None).is_err());
+        let ok = parse_sps(None, 0, 0, 0, 0, None).expect("an ordinary SPS");
+        assert_eq!((ok.width, ok.height), (1919, 1079));
+    }
+
+    #[test]
+    fn a_pcm_block_size_past_the_u8_wrap_is_refused() {
+        // (second pass) `ue as u8 + 3` panicked at 253 and truncated above it
+        assert!(parse_sps(None, 0, 0, 0, 0, Some(253)).is_err());
+        assert!(parse_sps(None, 0, 0, 0, 0, Some(3)).is_ok(), "an ordinary pcm size still parses");
+    }
+
+    /// A PPS up to the tile widths, then the given merge level / range-extension values.
+    fn pps_bytes(tiles: bool, tile_width_minus1: u64, merge_minus2: u64, tx_skip_minus2: Option<u64>) -> Vec<u8> {
+        let mut w = W::new();
+        w.ue(0); // pps id
+        w.ue(0); // sps id
+        w.bit(false); // dependent slices
+        w.bit(false); // output flag present
+        w.bits(0, 3); // extra slice header bits
+        w.bit(false); // sign data hiding
+        w.bit(false); // cabac init present
+        w.ue(0); // ref idx l0
+        w.ue(0); // ref idx l1
+        w.se(0); // init qp
+        w.bit(false); // constrained intra
+        w.bit(tx_skip_minus2.is_some()); // transform skip enabled
+        w.bit(false); // cu qp delta
+        w.se(0);
+        w.se(0);
+        w.bit(false); // slice chroma qp offsets
+        w.bit(false); // weighted pred
+        w.bit(false); // weighted bipred
+        w.bit(false); // transquant bypass
+        w.bit(tiles);
+        w.bit(false); // entropy sync
+        if tiles {
+            w.ue(1); // columns minus1 -> one explicit width follows
+            w.ue(0); // rows minus1
+            w.bit(false); // uniform spacing
+            w.ue(tile_width_minus1);
+            w.bit(false); // loop filter across tiles
+        }
+        w.bit(false); // loop filter across slices
+        w.bit(false); // deblocking control present
+        w.bit(false); // scaling list data present
+        w.bit(false); // lists modification present
+        w.ue(merge_minus2);
+        w.bit(false); // slice header extension present
+        match tx_skip_minus2 {
+            Some(v) => {
+                w.bit(true); // extension present
+                w.bit(true); // range extension
+                w.bit(false); // multilayer
+                w.bit(false); // 3d
+                w.bit(false); // scc
+                w.bits(0, 4);
+                w.ue(v);
+                w.bit(false); // cross component prediction
+                w.bit(false); // chroma qp offset list
+                w.ue(0);
+                w.ue(0);
+                w.ue(0);
+                w.ue(0);
+                w.ue(0);
+            }
+            None => w.bit(false),
+        }
+        w.bytes
+    }
+
+    #[test]
+    fn huge_pps_exp_golomb_values_are_refused_not_wrapped() {
+        // (second pass) tile width (u16 + 1), merge level (+2) and transform-skip size
+        // (u8 + 2) all overflowed or truncated before their checks
+        let bytes = pps_bytes(true, 65_535, 0, None);
+        assert!(matches!(pps(&mut BitReader::new(&bytes)), Err(Error::Invalid("tile column width"))), "width 65535 + 1");
+        let bytes = pps_bytes(false, 0, u32::MAX as u64 - 1, None);
+        assert!(matches!(pps(&mut BitReader::new(&bytes)), Err(Error::Invalid("log2_parallel_merge_level_minus2"))), "merge level near u32::MAX");
+        let bytes = pps_bytes(false, 0, 0, Some(254));
+        assert!(pps(&mut BitReader::new(&bytes)).is_err(), "transform skip size 254 + 2");
+        let bytes = pps_bytes(true, 959, 0, None);
+        assert!(pps(&mut BitReader::new(&bytes)).is_ok(), "an ordinary PPS still parses");
+    }
 }

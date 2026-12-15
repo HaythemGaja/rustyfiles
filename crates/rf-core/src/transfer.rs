@@ -180,12 +180,20 @@ impl SpeedHistory {
             self.buckets.push_back(0);
             self.at = ix;
         }
-        while self.at < ix {
-            // a stretch with no report is a stretch of 0
-            self.buckets.push_back(0);
-            self.at += 1;
-            if self.buckets.len() > HISTORY_BARS {
-                self.buckets.pop_front();
+        if ix - self.at >= HISTORY_BARS as u64 {
+            // a silence longer than the whole chart: every kept bar is a 0 either way, so
+            // skip the per-bucket fill instead of looping once per bucket of the gap
+            self.buckets.clear();
+            self.buckets.resize(HISTORY_BARS, 0);
+            self.at = ix;
+        } else {
+            while self.at < ix {
+                // a stretch with no report is a stretch of 0
+                self.buckets.push_back(0);
+                self.at += 1;
+                if self.buckets.len() > HISTORY_BARS {
+                    self.buckets.pop_front();
+                }
             }
         }
         if let Some(b) = self.buckets.back_mut() {
@@ -883,6 +891,19 @@ mod tests {
             h.push(i as f64, i as u64 * 1000);
         }
         assert_eq!(h.bars(400.0).len(), HISTORY_BARS);
+    }
+
+    #[test]
+    fn a_huge_time_jump_does_not_loop_per_bucket() {
+        // (second pass) the gap fill pushed one bucket per 2 seconds of silence: a jump of
+        // 10^12 s asked for ~5*10^11 iterations whose bars the last-30 trim then threw away
+        let mut h = SpeedHistory::default();
+        h.push(0.0, 0);
+        h.push(1_000_000_000_000.0, 5);
+        let bars = h.bars(1_000_000_000_000.0);
+        assert_eq!(bars.len(), HISTORY_BARS);
+        assert!(bars[..bars.len() - 1].iter().all(|&b| b == 0.0), "{bars:?}");
+        assert!(bars[bars.len() - 1] > 0.0, "the new report still lands in the running bar: {bars:?}");
     }
 
     // ---- the strip ----

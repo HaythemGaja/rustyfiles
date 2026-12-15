@@ -123,7 +123,8 @@ fn scaling_spec(b: &mut BitReader, count: usize) -> Result<ScalingSpec> {
         for j in 0..size {
             if next != 0 {
                 let delta = b.se()?;
-                next = (last + delta + 256).rem_euclid(256);
+                // the result is taken modulo 256 either way: wrap instead of overflowing
+                next = last.wrapping_add(delta).wrapping_add(256).rem_euclid(256);
                 use_default = j == 0 && next == 0;
             }
             let cur = if next == 0 { last } else { next };
@@ -317,7 +318,7 @@ pub fn sps(b: &mut BitReader) -> Result<Sps> {
     s.width_mbs = b.ue()? + 1;
     let map_units = b.ue()? + 1;
     s.frame_mbs_only = b.flag()?;
-    s.height_mbs = map_units * if s.frame_mbs_only { 1 } else { 2 };
+    s.height_mbs = map_units.checked_mul(if s.frame_mbs_only { 1 } else { 2 }).ok_or(Error::Invalid("picture size"))?;
     if !s.frame_mbs_only {
         s.mbaff = b.flag()?;
     }
@@ -328,9 +329,10 @@ pub fn sps(b: &mut BitReader) -> Result<Sps> {
     if b.flag()? {
         let (l, r, t, bo) = (b.ue()?, b.ue()?, b.ue()?, b.ue()?);
         let (ux, uy) = if s.chroma_format_idc == 0 { (1, 2 - s.frame_mbs_only as u32) } else { (2, 2 * (2 - s.frame_mbs_only as u32)) };
-        s.crop = (l * ux, r * ux, t * uy, bo * uy);
+        let mul = |v: u32, u: u32| v.checked_mul(u).ok_or(Error::Invalid("cropping rectangle"));
+        s.crop = (mul(l, ux)?, mul(r, ux)?, mul(t, uy)?, mul(bo, uy)?);
         let (w, h) = s.coded_size();
-        if s.crop.0 + s.crop.1 >= w || s.crop.2 + s.crop.3 >= h {
+        if s.crop.0.checked_add(s.crop.1).map_or(true, |sum| sum >= w) || s.crop.2.checked_add(s.crop.3).map_or(true, |sum| sum >= h) {
             return Err(Error::Invalid("cropping rectangle"));
         }
     }
@@ -615,5 +617,121 @@ mod tests {
         assert_eq!(m.l4[3], DEFAULT_4X4_INTER);
         assert_eq!(m.l4[5], DEFAULT_4X4_INTER);
         assert_eq!(m.l8[0], DEFAULT_8X8_INTRA);
+    }
+
+    struct W {
+        bytes: Vec<u8>,
+        nbits: usize,
+    }
+
+    impl W {
+        fn new() -> Self {
+            W { bytes: Vec::new(), nbits: 0 }
+        }
+        fn bit(&mut self, b: bool) {
+            self.bits(if b { 1 } else { 0 }, 1);
+        }
+        fn bits(&mut self, v: u64, n: u32) {
+            for i in (0..n).rev() {
+                if self.nbits % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let idx = self.bytes.len() - 1;
+                if (v >> i) & 1 == 1 {
+                    self.bytes[idx] |= 1 << (7 - self.nbits % 8);
+                }
+                self.nbits += 1;
+            }
+        }
+        fn ue(&mut self, v: u64) {
+            let x = v + 1;
+            let zz = 63 - x.leading_zeros();
+            for _ in 0..zz {
+                self.bit(false);
+            }
+            self.bits(x, zz + 1);
+        }
+        fn se(&mut self, v: i64) {
+            self.ue(if v > 0 { (2 * v - 1) as u64 } else { (-2 * v) as u64 });
+        }
+    }
+
+    /// A baseline-profile SPS up to the size fields, then the given height and crop.
+    fn sps_bytes(height_minus1: u64, frame_mbs_only: bool, crop: Option<[u64; 4]>) -> Vec<u8> {
+        let mut w = W::new();
+        w.bits(66, 8);
+        w.bits(0, 8);
+        w.bits(30, 8);
+        w.ue(0); // sps id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // pic_order_cnt_type 0
+        w.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        w.ue(0); // max_num_ref_frames
+        w.bit(false); // gaps in frame_num allowed
+        w.ue(0); // width_mbs_minus1
+        w.ue(height_minus1);
+        w.bit(frame_mbs_only);
+        if !frame_mbs_only {
+            w.bit(false); // mb_adaptive_frame_field_flag
+        }
+        w.bit(false); // direct_8x8_inference
+        match crop {
+            Some([l, r, t, b]) => {
+                w.bit(true);
+                w.ue(l);
+                w.ue(r);
+                w.ue(t);
+                w.ue(b);
+            }
+            None => w.bit(false),
+        }
+        w.bit(false); // vui_parameters_present
+        w.bytes
+    }
+
+    #[test]
+    fn an_sps_height_past_the_wrap_is_refused() {
+        // (second pass) height_mbs = map_units * 2 overflowed u32 before the <= 1024 check:
+        // panic in debug, and a wrapped height of 2 slipping past in release
+        let bytes = sps_bytes(2_147_483_648, false, None);
+        let mut b = BitReader::new(&bytes);
+        assert!(matches!(sps(&mut b), Err(Error::Invalid("picture size"))));
+        // the same count with frame_mbs_only is refused by the size check as before
+        let bytes = sps_bytes(2_147_483_648, true, None);
+        let mut b = BitReader::new(&bytes);
+        assert!(matches!(sps(&mut b), Err(Error::Invalid("picture size"))));
+        // and an ordinary SPS still parses
+        let bytes = sps_bytes(67, true, None);
+        let mut b = BitReader::new(&bytes);
+        let s = sps(&mut b).expect("a normal SPS");
+        assert_eq!(s.coded_size(), (16, 68 * 16));
+    }
+
+    #[test]
+    fn a_crop_past_the_wrap_is_refused() {
+        // (second pass) crop offset * unit and offset + offset both overflowed u32 first
+        let bytes = sps_bytes(0, true, Some([3_000_000_000, 0, 0, 0]));
+        let mut b = BitReader::new(&bytes);
+        assert!(matches!(sps(&mut b), Err(Error::Invalid("cropping rectangle"))));
+        let bytes = sps_bytes(0, true, Some([1_073_741_824, 1_073_741_824, 0, 0]));
+        let mut b = BitReader::new(&bytes);
+        assert!(matches!(sps(&mut b), Err(Error::Invalid("cropping rectangle"))), "the two sides together are checked too");
+    }
+
+    #[test]
+    fn a_max_scaling_delta_wraps_modulo_256_instead_of_overflowing() {
+        // (second pass) last + delta + 256 in i32: a delta of i32::MAX panicked in debug
+        let mut w = W::new();
+        w.bit(true); // a scaling list follows
+        w.se(i32::MAX as i64);
+        for _ in 0..15 {
+            w.se(0);
+        }
+        let mut b = BitReader::new(&w.bytes);
+        let spec = scaling_spec(&mut b, 1).expect("the list parses");
+        match &spec.lists[0] {
+            ListSpec::Explicit(v) => assert_eq!(v[0], 7, "(8 + i32::MAX + 256) mod 256 == 7"),
+            other => panic!("expected an explicit list, got {other:?}"),
+        }
     }
 }

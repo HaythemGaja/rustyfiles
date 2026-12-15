@@ -145,8 +145,11 @@ impl TextFile {
             Some(le) => {
                 for i in memchr::memchr_iter(b'\n', &buf) {
                     let pos = from + i as u64;
-                    let (lo, other) = if le { (pos, i + 1) } else { (pos - 1, i.wrapping_sub(1)) };
-                    if (lo - self.start) % 2 == 0 && buf.get(other) == Some(&0) {
+                    // a big-endian newline is the pair 00 0A: a 0A at the very start of the
+                    // data has no first byte before it, and one at `start` is not aligned
+                    let lo = if le { pos } else { match pos.checked_sub(1) { Some(v) => v, None => continue } };
+                    let other = if le { i + 1 } else { i.wrapping_sub(1) };
+                    if lo >= self.start && (lo - self.start) % 2 == 0 && buf.get(other) == Some(&0) {
                         found.push(lo + 2);
                     }
                 }
@@ -286,6 +289,22 @@ mod tests {
         assert_eq!(f.line_count(), 2);
         assert_eq!(f.line(0).unwrap().len(), 2 * 1024 * 1024);
         assert_eq!(f.line(1).unwrap(), "second");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_be_file_whose_first_byte_is_a_newline_does_not_panic_the_indexer() {
+        // (second pass) a detected UTF-16BE file starting with 0x0A made the indexer
+        // subtract 1 from position 0 while looking for the newline's first byte
+        let path = std::env::temp_dir().join(format!("rf-textload-be0a-{}.txt", std::process::id()));
+        let mut body = vec![b'\n', 0];
+        body.extend(b"\x00a".repeat(200));
+        std::fs::write(&path, &body).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        assert_eq!(f.encoding_name(), "UTF-16BE");
+        f.index_all();
+        assert!(f.is_indexed());
+        assert_eq!(f.line_count(), 1, "the stray leading byte is not a line break");
         let _ = std::fs::remove_file(&path);
     }
 

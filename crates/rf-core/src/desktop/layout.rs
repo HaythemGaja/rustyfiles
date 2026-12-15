@@ -214,10 +214,11 @@ impl Store {
         if let Some(l) = by_key.get(&key) {
             return Some((l.clone(), false));
         }
-        let area = m.size.w as i64 * m.size.h as i64;
+        // areas in u64: a hand-edited layout key can hold dimensions whose product overflows i64
+        let area = m.size.w as u64 * m.size.h as u64;
         by_key
             .iter()
-            .filter_map(|(k, l)| parse_layout_key(k).map(|(w, h, p)| ((w as i64 * h as i64 - area).abs(), (p as i64 - m.scale_percent as i64).abs(), k, l)))
+            .filter_map(|(k, l)| parse_layout_key(k).map(|(w, h, p)| ((w as u64 * h as u64).abs_diff(area), (p as i64 - m.scale_percent as i64).abs(), k, l)))
             .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)))
             .map(|(_, _, _, l)| (l.clone(), true))
     }
@@ -544,6 +545,10 @@ impl Store {
                 for r in l.removed.values_mut() {
                     r.col = remap(r.col, a.pitch_x, b.pitch_x);
                     r.row = remap(r.row, a.pitch_y, b.pitch_y);
+                    // a restored item is placed with its remembered offsets: rescale them with
+                    // the cells, or they are measured in the old pitch and spill out of the new cell
+                    r.dx = off(r.dx, a.pitch_x, b.pitch_x);
+                    r.dy = off(r.dy, a.pitch_y, b.pitch_y);
                 }
             }
         }
@@ -614,6 +619,34 @@ mod tests {
     fn cell(r: &Resolved, name: &str) -> (usize, u32, u32) {
         let p = r.placed[&ItemId::user(name)];
         (p.monitor, p.cell.col, p.cell.row)
+    }
+
+    #[test]
+    fn a_huge_stored_layout_key_does_not_overflow_the_nearest_search() {
+        // (second pass) the area products were i64: a hand-edited key of
+        // 3100000000x3100000000 overflowed the distance to the monitor's area
+        let mut s = Store::default();
+        let mut l = MonitorLayout::default();
+        l.items.insert("u:a".into(), Slot { col: 0, row: 0, dx: 0, dy: 0, at: 1 });
+        s.layouts.entry("A".into()).or_default().insert("3100000000x3100000000@100".into(), l);
+        let m = [mon("A", 1920, 1080, 100, true, 0)];
+        let r = s.resolve(&m, &ids(&["a"]), 0);
+        assert_eq!(cell(&r, "a"), (0, 0, 0), "the only stored layout is the nearest one there is");
+    }
+
+    #[test]
+    fn an_icon_size_change_rescales_a_deleted_items_offsets_too() {
+        // (second pass) live slots had dx/dy rescaled to the new pitch but deleted ones kept
+        // the old pitch's offset, so a restore landed outside its new cell
+        let mut s = Store::default();
+        let mut l = MonitorLayout::default();
+        l.removed.insert("u:gone".into(), Removed { col: 0, row: 0, dx: 74, dy: 37, at: 1, gone_ms: 0 });
+        s.layouts.entry("A".into()).or_default().insert("225x150@100".into(), l);
+        s.set_icon_size(IconSize::Small);
+        let r = &s.layouts["A"]["225x150@100"].removed["u:gone"];
+        let (a, b) = (metrics_spaced(IconSize::Medium, 100, None), metrics_spaced(IconSize::Small, 100, None));
+        assert_eq!(r.dx, (74i64 * b.pitch_x as i64 / a.pitch_x as i64) as i32);
+        assert_eq!(r.dy, (37i64 * b.pitch_y as i64 / a.pitch_y as i64) as i32);
     }
 
     #[test]

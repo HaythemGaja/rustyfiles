@@ -318,7 +318,7 @@ fn rewrite(
     let kind = kind_of(archive).context("Desteklenmeyen arşiv türü")?;
     let part = part_path(archive);
     let _ = fs::remove_file(&part); // stale leftover of a crashed edit
-    let new_total: u64 = items.iter().map(|i| i.size).sum();
+    let new_total: u64 = crate::sat_total(items.iter().map(|i| i.size));
     let mut ctx = CompressCtx {
         progress,
         cancelled,
@@ -379,10 +379,10 @@ fn rewrite_zip(
         encrypted |= f.encrypted();
         let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
         if !removed(&name) {
-            keep_bytes += f.compressed_size();
+            keep_bytes = keep_bytes.saturating_add(f.compressed_size());
         }
     }
-    ctx.total += keep_bytes;
+    ctx.total = ctx.total.saturating_add(keep_bytes);
     let pw = if encrypted { opts.pw() } else { None };
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
     let mut n_removed = 0u64;
@@ -400,7 +400,7 @@ fn rewrite_zip(
             None => zw.raw_copy_file(f).context("Zip girdisi kopyalanamadı")?,
         }
         ctx.current = name;
-        ctx.done += csize;
+        ctx.done = ctx.done.saturating_add(csize);
         ctx.emit(false);
     }
     for item in items {
@@ -453,10 +453,10 @@ fn rewrite_7z(
     let mut keep = 0u64;
     for e in &ar.files {
         if !e.is_anti_item && !e.is_directory && !removed(&e.name) {
-            keep += e.size;
+            keep = keep.saturating_add(e.size);
         }
     }
-    ctx.total += keep;
+    ctx.total = ctx.total.saturating_add(keep);
     let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
     let mut sw = sevenz_rust2::ArchiveWriter::create(part).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
     sw.set_content_methods(sz_content_methods(5, if encrypted { opts.pw() } else { None }));
@@ -514,7 +514,7 @@ fn rewrite_tar(
     ctx: &mut CompressCtx,
 ) -> Result<u64> {
     let old_len = super::source_len(archive)?;
-    ctx.total += old_len;
+    ctx.total = ctx.total.saturating_add(old_len);
     let counter = Rc::new(Cell::new(0u64));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
     let out = BufWriter::with_capacity(CHUNK, File::create(part)?);
@@ -620,6 +620,86 @@ mod tests {
 
     fn opts(p: Option<&str>) -> Options {
         Options { password: p.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn declared_compressed_sizes_past_u64_max_do_not_panic_a_rewrite() {
+        // (second pass) the rewrite total summed declared compressed sizes unchecked:
+        // two zip64 entries at u64::MAX panicked before anything was copied
+        let out = tmp("bigcomp");
+        let arch = out.join("big.zip");
+        let build = |arch: &Path| {
+            let mut b: Vec<u8> = Vec::new();
+            let mut centrals: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            for name in ["a.txt", "b.txt"] {
+                let crc = crc32fast::hash(b"x");
+                let mut extra = Vec::new();
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&16u16.to_le_bytes());
+                extra.extend_from_slice(&1u64.to_le_bytes());
+                extra.extend_from_slice(&(u64::MAX - 1024).to_le_bytes());
+                let offset = b.len() as u32;
+                b.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&crc.to_le_bytes());
+                b.extend_from_slice(&u64::MAX.to_le_bytes()[..4]);
+                b.extend_from_slice(&u64::MAX.to_le_bytes()[..4]);
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                b.extend_from_slice(name.as_bytes());
+                b.extend_from_slice(&extra);
+                b.push(b'x');
+                centrals.push((name.as_bytes().to_vec(), crc, offset));
+            }
+            let cd_start = b.len() as u32;
+            for (name, crc, offset) in &centrals {
+                let mut extra = Vec::new();
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&16u16.to_le_bytes());
+                extra.extend_from_slice(&1u64.to_le_bytes());
+                extra.extend_from_slice(&(u64::MAX - 1024).to_le_bytes());
+                b.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&45u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&crc.to_le_bytes());
+                b.extend_from_slice(&u64::MAX.to_le_bytes()[..4]);
+                b.extend_from_slice(&u64::MAX.to_le_bytes()[..4]);
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&offset.to_le_bytes());
+                b.extend_from_slice(name);
+                b.extend_from_slice(&extra);
+            }
+            let cd_size = b.len() as u32 - cd_start;
+            b.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&cd_size.to_le_bytes());
+            b.extend_from_slice(&cd_start.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            fs::write(arch, &b).unwrap();
+        };
+        build(&arch);
+        let before = fs::read(&arch).unwrap();
+        // the property under test: the edit returns (Ok or Err), it must not panic,
+        // and the original archive is left as it was
+        let _ = delete(&arch, &["nope".to_string()], &Options::default(), &mut |_| {}, &|| false);
+        assert_eq!(fs::read(&arch).unwrap(), before, "a failed rewrite leaves the archive untouched");
+        let _ = fs::remove_dir_all(&out);
     }
 
     /// proje/{a.txt, sub/b.txt, sub/deep/c.txt, empty/}

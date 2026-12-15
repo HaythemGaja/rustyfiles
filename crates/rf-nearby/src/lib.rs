@@ -647,7 +647,16 @@ impl Inner {
         if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
             return;
         }
-        self.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
+        {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            // a LAN peer announcing thousands of fake services must not grow the list (and
+            // the rebuild on every insert) without bound: past the cap, only a device that
+            // is already known gets through
+            if !peer_admissible(peers.len(), peers.contains_key(&seen.id)) {
+                return;
+            }
+            peers.insert(seen.id.clone(), seen);
+        }
         self.notify_peers();
     }
 
@@ -762,9 +771,27 @@ impl Inner {
     }
 }
 
+/// At most this many distinct devices are remembered from their advertisements.
+const MAX_PEERS: usize = 1024;
+
+/// Whether a newly seen device may join the list of `current` known ones.
+fn peer_admissible(current: usize, known: bool) -> bool {
+    known || current < MAX_PEERS
+}
+
 #[cfg(test)]
 mod crossing_tests {
     use super::crossing_winner;
+
+    #[test]
+    fn new_devices_stop_at_the_cap_but_known_ones_still_refresh() {
+        // (second pass) advertisements were kept without bound, and every insert rebuilt
+        // and sorted the whole peer list for the listener
+        assert!(super::peer_admissible(0, false));
+        assert!(super::peer_admissible(super::MAX_PEERS - 1, false));
+        assert!(!super::peer_admissible(super::MAX_PEERS, false));
+        assert!(super::peer_admissible(super::MAX_PEERS, true), "a known device's refresh always gets through");
+    }
 
     /// Both devices must keep the same one of the two pairings: the one the device with the smaller id opened.
     #[test]

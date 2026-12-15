@@ -111,15 +111,30 @@ pub async fn read_frame<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStre
     Ok(serde_json::from_slice(&buf)?)
 }
 
+/// The longest offer path taken from a peer (Windows' long-path ceiling): a real file's
+/// relative path never comes near it, and the bound keeps the parts Vec small whatever a
+/// peer claims (one `&str` per 2-byte part was an eightfold size amplifier).
+const MAX_PATH_BYTES: usize = 32_768;
+/// At most this many parts in one offer path.
+const MAX_PARTS: usize = 4096;
+
 /// A relative path from a peer, as its parts; `None` for anything that could leave the destination folder: an absolute path, an empty
 /// part, `.`, `..`, a control character. What a part may not be called on this platform is fixed afterwards ([`local_name`]).
 pub fn safe_parts(path: &str) -> Option<Vec<&str>> {
-    if path.is_empty() || path.starts_with('/') {
+    if path.is_empty() || path.starts_with('/') || path.len() > MAX_PATH_BYTES {
         return None;
     }
-    let parts: Vec<&str> = path.split('/').collect();
-    let bad = |p: &&str| p.is_empty() || *p == "." || *p == ".." || p.chars().any(char::is_control);
-    if parts.iter().any(bad) { None } else { Some(parts) }
+    let mut parts = Vec::with_capacity(path.len() / 2 + 1);
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.chars().any(char::is_control) {
+            return None;
+        }
+        parts.push(part);
+        if parts.len() > MAX_PARTS {
+            return None;
+        }
+    }
+    Some(parts)
 }
 
 /// A name from a peer as this platform can store it. On Windows: `<>:"|?*\` become `_`, trailing dots and spaces go, and a reserved
@@ -152,6 +167,15 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a\u{0}b"] {
             assert_eq!(safe_parts(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_absurdly_deep_path_is_refused_before_it_is_collected() {
+        // (second pass) the parts were collected unbounded: "a/a/a/..." millions deep turned
+        // a frame of a few dozen megabytes into a Vec eight times larger, from one hello
+        let deep = "a/".repeat(100_000) + "a";
+        assert_eq!(safe_parts(&deep), None);
+        assert!(safe_parts(&("a/".repeat(100) + "a")).map(|p| p.len() == 101).unwrap_or(false), "an ordinary deep path still passes");
     }
 
     #[test]

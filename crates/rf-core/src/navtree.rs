@@ -244,9 +244,13 @@ pub struct NavTree {
 /// The key a path is compared by: lower case, backslashes, no verbatim prefix, no trailing
 /// separator (a drive root keeps one: `c:\`).
 pub fn norm(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&s);
-    let t = s.replace('/', "\\").to_lowercase();
+    let lossy = p.to_string_lossy();
+    // no verbatim prefix: `\\?\UNC\srv\share` is the plain UNC path `\\srv\share`
+    let owned: String = match lossy.strip_prefix(r"\\?\UNC\") {
+        Some(r) => format!(r"\\{r}"),
+        None => lossy.strip_prefix(r"\\?\").map(str::to_string).unwrap_or_else(|| lossy.into_owned()),
+    };
+    let t = owned.replace('/', "\\").to_lowercase();
     let t = t.trim_end_matches('\\');
     if t.len() == 2 && t.ends_with(':') {
         format!("{t}\\")
@@ -273,7 +277,7 @@ pub fn visible_range(n: usize, into_tree: f32, view_h: f32, row_h: f32, overscan
         return (0, n.min(first_frame_rows));
     }
     let first = ((into_tree / row_h).floor().max(0.) as usize).saturating_sub(overscan).min(n);
-    let last = (((into_tree + view_h) / row_h).ceil().max(0.) as usize + overscan).min(n);
+    let last = (((into_tree + view_h) / row_h).ceil().max(0.) as usize).saturating_add(overscan).min(n);
     (first.min(last), last)
 }
 
@@ -2002,6 +2006,18 @@ mod tests {
         assert_eq!(visible_range(10, 5000., 300., 30., 6, 40), (10, 10));
         // the last rows
         assert_eq!(visible_range(1000, 29_800., 300., 30., 6, 40), (987, 1000));
+        // (second pass) an infinite scroll / a zero row height saturates instead of overflowing
+        assert_eq!(visible_range(10, f32::INFINITY, 300., 30., 6, 40), (10, 10));
+        assert_eq!(visible_range(100, 300., 300., 0., 6, 40), (100, 100));
+    }
+
+    #[test]
+    fn a_verbatim_unc_path_keys_like_the_plain_one() {
+        // (second pass) `norm` promised no verbatim prefix but kept `\\?\UNC\` whole, so a
+        // root given that way never matched its children spelled plainly
+        assert_eq!(norm(Path::new(r"\\?\UNC\srv\share")), norm(Path::new(r"\\srv\share")));
+        assert_eq!(norm(Path::new(r"\\?\UNC\srv\share\dir")), norm(Path::new(r"\\srv\share\dir")));
+        assert_eq!(norm(Path::new(r"\\?\C:\Users\ali")), norm(Path::new(r"C:\Users\ali")));
     }
 
     #[test]

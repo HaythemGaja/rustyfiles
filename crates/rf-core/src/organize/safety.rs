@@ -25,7 +25,7 @@ pub fn is_partial_download(name: &str) -> bool {
 }
 
 /// A path as text for comparing: backslashes, no `\\?\` prefix, no trailing separator (except
-/// of a drive root), case and Turkish i-letters folded.
+/// of a drive root), `.` / `..` / doubled separators resolved, case and Turkish i-letters folded.
 pub fn norm(p: &Path) -> String {
     let mut s = p.to_string_lossy().replace('/', "\\");
     if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
@@ -33,10 +33,64 @@ pub fn norm(p: &Path) -> String {
     } else if let Some(r) = s.strip_prefix(r"\\?\") {
         s = r.to_string();
     }
+    if let Some(resolved) = resolve_dots(&s) {
+        return fold_case(&resolved);
+    }
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
     }
     fold_case(&s)
+}
+
+/// Lexically resolves `.` and `..` (and doubled separators) of a drive-absolute (`C:\...`) or
+/// UNC (`\\server\share\...`) path. Windows resolves the same spellings when the path is used,
+/// so the text comparisons in [`norm`] must too, or `C:\Users\me\.\AppData` would pass for a
+/// folder that is not protected. `..` never climbs past the root or the share. Other spellings
+/// (relative, drive-relative, Unix after the separator fold) keep their text as before.
+fn resolve_dots(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let (prefix, rest): (String, &str) = if s.starts_with("\\\\") {
+        // the first two real components are the server and the share; where the share ends
+        // is tracked by walking, so any run of separators between them is handled
+        let (mut server, mut share, mut after, mut off, mut seen) = ("", "", s.len(), 0usize, 0usize);
+        for part in s[2..].split('\\') {
+            if !part.is_empty() && part != "." {
+                seen += 1;
+                if seen == 1 {
+                    server = part;
+                } else {
+                    share = part;
+                    after = 2 + off + part.len();
+                    break;
+                }
+            }
+            off += part.len() + 1;
+        }
+        if seen < 2 {
+            return None;
+        }
+        (format!(r"\\{server}\{share}"), &s[after..])
+    } else if b.len() >= 3 && b[1] == b':' && b[0].is_ascii_alphabetic() && b[2] == b'\\' {
+        (format!("{}\\", &s[..2]), &s[3..])
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for c in rest.split('\\') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let mut out = prefix;
+    for c in parts {
+        out.push('\\');
+        out.push_str(c);
+    }
+    Some(out)
 }
 
 /// Is `child` the same place as `parent` or somewhere below it? Both from [`norm`].
@@ -223,6 +277,13 @@ mod tests {
         assert!(is_inside(&norm(Path::new(r"C:\Işık\x")), &norm(Path::new(r"C:\İŞİK"))));
         assert_eq!(norm(Path::new(r"C:\İlk")), norm(Path::new(r"C:\ilk")));
         assert_eq!(norm(Path::new(r"C:\ILIK")), norm(Path::new(r"C:\ılık")));
+        // (second pass) `.` / `..` / doubled separators resolve before comparing: Windows
+        // resolves the same spellings, so the protected-folder checks must too
+        assert_eq!(norm(Path::new(r"C:\Users\Özer\.\AppData")), norm(Path::new(r"C:\Users\Özer\AppData")));
+        assert_eq!(norm(Path::new(r"C:\Users\Özer\Downloads\..\AppData")), norm(Path::new(r"C:\Users\Özer\AppData")));
+        assert_eq!(norm(Path::new(r"C:\\Users\\Özer\\AppData")), norm(Path::new(r"C:\Users\Özer\AppData")));
+        assert_eq!(norm(Path::new(r"\\srv\share\a\..\b")), norm(Path::new(r"\\srv\share\b")));
+        assert_eq!(norm(Path::new(r"C:\a\..\..\b")), norm(Path::new(r"C:\b")), ".. does not climb past the root");
     }
 
     #[test]
@@ -245,6 +306,10 @@ mod tests {
         assert_eq!(r(r"C:\Users\Özer", false), Some(Refusal::UserProfile));
         assert_eq!(r(r"c:\users\özer\", false), Some(Refusal::UserProfile));
         assert_eq!(r(r"C:\Users\Özer\AppData", false), Some(Refusal::AppData));
+        // (second pass) dotted / dotted-up / doubled spellings of a protected folder refuse too
+        assert_eq!(r(r"C:\Users\Özer\.\AppData", false), Some(Refusal::AppData));
+        assert_eq!(r(r"C:\Users\Özer\Downloads\..\AppData", false), Some(Refusal::AppData));
+        assert_eq!(p.refuse_dest(Path::new(r"C:\Users\Özer\.\AppData\Roaming")), Some(Refusal::AppData));
         assert_eq!(r(r"C:\Users\Özer\AppData\Local\Temp", false), Some(Refusal::AppData));
         assert_eq!(r(r"C:\Users\Özer\AppData\Roaming\rustyfiles\jobs", false), Some(Refusal::AppData));
         assert_eq!(r(r"D:\portable\rustyfiles", false), Some(Refusal::AppOwn));

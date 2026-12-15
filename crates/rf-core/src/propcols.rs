@@ -216,7 +216,15 @@ impl PropValue {
             (PropValue::Text(a), PropValue::Text(b)) => natural_cmp(a, b),
             (PropValue::Empty, PropValue::Empty) => Ordering::Equal,
             _ => match (self.as_f64(), other.as_f64()) {
-                (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+                // a directly built Float(NaN) has no partial order (it compares equal to
+                // everything, which is none): order it after every number so the
+                // comparison stays a total order
+                (Some(a), Some(b)) => match (a.is_nan(), b.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+                },
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
@@ -584,6 +592,18 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_nan_value_orders_after_every_number() {
+        // (second pass) a directly built Float(NaN) compared Equal to every number via
+        // partial_cmp's None, which is no order at all (0 < 10 but NaN == both)
+        let nan = PropValue::Float(f64::NAN);
+        assert_eq!(nan.cmp_present(&PropValue::Int(0)), Ordering::Greater);
+        assert_eq!(PropValue::Int(0).cmp_present(&nan), Ordering::Less);
+        assert_eq!(nan.cmp_present(&PropValue::Float(f64::NAN)), Ordering::Equal);
+        assert_eq!(compare_values(&PropValue::Float(10.0), &nan, SortDir::Asc), Ordering::Less);
+        assert_eq!(compare_values(&nan, &PropValue::Float(10.0), SortDir::Desc), Ordering::Less, "descending keeps NaN last among the numbers");
     }
 
     #[test]

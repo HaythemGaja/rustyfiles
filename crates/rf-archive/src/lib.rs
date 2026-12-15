@@ -392,6 +392,13 @@ fn unique_path(p: &Path, keep_ext: bool) -> PathBuf {
     p.to_path_buf()
 }
 
+/// A total of sizes that saturates instead of overflowing. The sizes come from archive headers
+/// (crafted entries can declare `u64::MAX`) or from sparse files: a plain sum panics in debug
+/// builds and wraps to nonsense in release.
+pub(crate) fn sat_total(sizes: impl IntoIterator<Item = u64>) -> u64 {
+    sizes.into_iter().fold(0u64, u64::saturating_add)
+}
+
 /// Files' "Extract to <name>\" target: a folder next to the archive, named after it without the
 /// archive extension (`photos.tar.gz` -> `photos`), made unique (`photos (2)`) if it exists.
 pub fn smart_extract_dir(archive: &Path) -> PathBuf {
@@ -1404,7 +1411,7 @@ pub fn compress_with(
         fs::create_dir_all(parent)?;
     }
     let items = collect(sources, &[final_path.clone(), part.clone()])?;
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total: u64 = sat_total(items.iter().map(|i| i.size));
     let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
 
     let res = match format {
@@ -1823,6 +1830,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn size_totals_saturate_instead_of_overflowing() {
+        // (second pass) declared sizes saturate: a plain sum of two u64::MAX panicked in debug
+        // builds and wrapped in release; every compress/edit total goes through sat_total
+        assert_eq!(sat_total([u64::MAX, 1]), u64::MAX);
+        assert_eq!(sat_total([u64::MAX - 1024, u64::MAX - 1024]), u64::MAX);
+        assert_eq!(sat_total(Vec::<u64>::new()), 0);
+        assert_eq!(sat_total([2, 3]), 5);
+    }
 
     #[test]
     fn a_huge_tar_mtime_does_not_panic() {
@@ -2445,6 +2462,10 @@ mod tests {
         let mut t = Vec::new();
         r.read_to_end(&mut t).unwrap();
         assert_eq!(t, b"89");
+        // (second pass) seeking past the end saturates instead of wrapping to a small position
+        r.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert_eq!(r.seek(SeekFrom::Current(1)).unwrap(), u64::MAX);
+        assert_eq!(r.seek(SeekFrom::Start(0)).unwrap(), 0);
         let _ = fs::remove_dir_all(&out);
     }
 

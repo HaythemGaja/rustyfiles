@@ -49,6 +49,14 @@ impl Bits<'_> {
 
     fn read(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);
+        Ok(self.read_wide(n)? as u32)
+    }
+
+    /// Up to 64 bits: a 32-bit sample with the side channel's extra bit is 33.
+    fn read_wide(&mut self, n: u32) -> Result<u64> {
+        if n > 64 {
+            return Err(Error::Invalid("FLAC field too wide"));
+        }
         if self.left() < n as usize {
             return Err(Error::Invalid("FLAC frame ends early"));
         }
@@ -62,14 +70,14 @@ impl Bits<'_> {
             self.pos += take as usize;
             need -= take;
         }
-        Ok(v as u32)
+        Ok(v)
     }
 
     fn signed(&mut self, n: u32) -> Result<i64> {
         if n == 0 {
             return Ok(0);
         }
-        let v = self.read(n)? as i64;
+        let v = self.read_wide(n)? as i64;
         Ok((v << (64 - n)) >> (64 - n))
     }
 
@@ -241,11 +249,13 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
             residual(r, &mut x, order)?;
             let c = FIXED[order];
             for i in order..n {
+                // residuals are not bounded by the sample depth, so a crafted frame walks
+                // the predictor past i64::MAX: wrapping is what release builds always did
                 let mut p = 0i64;
                 for (j, k) in c.iter().enumerate() {
-                    p += k * x[i - 1 - j];
+                    p = p.wrapping_add(k.wrapping_mul(x[i - 1 - j]));
                 }
-                x[i] += p;
+                x[i] = x[i].wrapping_add(p);
             }
         }
         32..=63 => {
@@ -272,9 +282,9 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
             for i in order..n {
                 let mut p = 0i64;
                 for (j, k) in coef.iter().enumerate() {
-                    p += k * x[i - 1 - j];
+                    p = p.wrapping_add(k.wrapping_mul(x[i - 1 - j]));
                 }
-                x[i] += p >> shift;
+                x[i] = x[i].wrapping_add(p >> shift);
             }
         }
         _ => return Err(Error::Invalid("FLAC subframe type")),
@@ -322,4 +332,70 @@ fn residual(r: &mut Bits, x: &mut [i64], order: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitW {
+        bytes: Vec<u8>,
+        n: usize,
+    }
+
+    impl BitW {
+        fn new() -> Self {
+            BitW { bytes: Vec::new(), n: 0 }
+        }
+        fn put(&mut self, v: u64, bits: u32) {
+            for i in (0..bits).rev() {
+                let bit = ((v >> i) & 1) as u8;
+                if self.n % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= bit << (7 - (self.n % 8));
+                self.n += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_33_bit_sample_keeps_its_sign_bit() {
+        // (second pass) 32-bit samples plus the side channel's extra bit read 33 bits: the
+        // read truncated to u32 (losing bit 32) and sign-extended from bit 31 instead
+        let mut r = Bits { d: &[0x80, 0, 0, 0, 0], pos: 0 };
+        assert_eq!(r.signed(33).unwrap(), -4_294_967_296, "100...0 (33 bits)");
+        let mut r = Bits { d: &[0xFF, 0xFF, 0xFF, 0xFF, 0x80], pos: 0 };
+        assert_eq!(r.signed(33).unwrap(), -1, "33 ones");
+        let mut r = Bits { d: &[0x7F, 0xFF, 0xFF, 0xFF, 0xE0], pos: 0 };
+        assert_eq!(r.signed(33).unwrap(), 4_294_967_295, "0 then 32 ones");
+    }
+
+    #[test]
+    fn a_crafted_residual_cannot_overflow_the_predictor() {
+        // (second pass) Rice residuals are unbounded by the sample depth: a constant large
+        // residual makes the order-4 fixed predictor pass i64::MAX within a few hundred
+        // samples (panic in debug, wrap in release). Wrapping is what release always did.
+        let mut w = BitW::new();
+        w.put(0, 1); // subframe padding bit
+        w.put(12, 6); // fixed predictor, order 4
+        w.put(0, 1); // no wasted bits
+        for _ in 0..4 {
+            w.put(0, 16); // warmup samples
+        }
+        w.put(1, 2); // residual method 1
+        w.put(0, 4); // partition order 0
+        w.put(30, 5); // Rice parameter 30
+        // zigzag(536870912) = 1073741824: quotient 1 (unary "01"), remainder 0 in 30 bits
+        for _ in 0..4092 {
+            w.put(0, 1);
+            w.put(1, 1);
+            w.put(0, 30);
+        }
+        let mut r = Bits { d: &w.bytes, pos: 0 };
+        let mut out = vec![0i32; 4096];
+        subframe(&mut r, &mut out, 16).expect("a wrapping predictor still decodes the frame");
+        assert_eq!(out[4], 536_870_912, "the first predicted sample is the residual itself");
+    }
 }

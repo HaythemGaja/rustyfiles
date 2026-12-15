@@ -258,3 +258,284 @@ One fix (A9) has no dedicated test. The reason is stated at A9.
 `tests/mkv.rs`, `tests/mp4.rs`, `tests/mxf.rs`, `tests/ts.rs`.
 No file was deleted. No layout or content was redesigned.
 The only removals are the replaced buggy lines at each fix site.
+
+---
+
+## Ember second pass — 2026-12-15
+
+A second fresh-eyes pass over the tree above, at the owner's order ("do not redo
+them" applies to the section above; this section appends to it). Four read-only
+scanner agents covered the files the first pass never touched (`navtree`,
+`transfer` (rf-core), `recycle_bin`, `organize/{plan,rule,safety,summary}`,
+`desktop/*`, `propcols`, `previewpane`, `sort`, `sortkeys`, `addrcmd`,
+`hotkey`, `openrules`, `namefilter`, `thumbcache`, rf-archive's
+`names/timeconv/rar/parwrite/winrar/zipwrite`, rf-nearby's
+`proto/discovery/tls/trust`, and rustdecoder's pure parsers). The author then
+re-read the first-pass files (`format`, `entry`, `history`, `tags`, `store`,
+`treemap`, `shelf`, `rename`, `textload`, archive `lib/own/edit/iso/volume`,
+nearby `identity/transfer`) and verified every candidate personally against
+the code before changing anything. Every fix below was run red first, except
+where noted.
+
+### rf-core
+
+- **S1 `organize/safety.rs` — protected-folder checks bypassed by dotted spellings
+  (Medium).** `norm()` did not collapse `.` / `..` / doubled separators, so
+  `C:\Users\me\.\AppData` or `C:\Users\me\Downloads\..\AppData` passed `refuse`
+  and `refuse_dest`, while Windows resolves them to the protected folder.
+  `norm` now resolves drive-absolute and UNC paths lexically (never above the
+  root or share) before folding. Scanner A found it; regression asserts added
+  in `norm_and_inside` and the (Windows-gated) refuse tests.
+- **`rename.rs` — superscript device names now reserved.** `validate` missed
+  COM¹/LPT³ spellings that Windows treats as COM1/LPT3 (rf-archive's
+  `windows_safe` already refused them). Normalized before the reserved check,
+  matching it. Pinned by `superscript_device_names_are_reserved_too`.
+- **`shelf.rs` — relocating an absent item no longer drops the target.**
+  `relocate(from, to)` removed `to` from the shelf even when `from` was never
+  on it. The duplicate-removal now only runs when `from` is present.
+- **`textload.rs` — UTF-16BE indexer subtracted below 0.** A detected-BE file
+  whose first byte is 0x0A made `pos - 1` underflow at position 0 (debug
+  panic). The neighbour byte is now bounds-checked (`checked_sub`, alignment
+  guarded by `lo >= start`). Red was `attempt to subtract with overflow` at
+  the exact line. Pinned by
+  `a_be_file_whose_first_byte_is_a_newline_does_not_panic_the_indexer`.
+- **`format.rs` — the two cosmetics the first pass left are fixed.**
+  `size_in` now picks its precision tier by the rounded value (9.996 KB prints
+  "10,0 KB", not "10,00 KB"; 99.96 KB prints "100 KB"), and a 59.5-minute age
+  rounds to "1 h ago", not "60 min ago". Both pinned in the existing tests.
+- **`navtree.rs` — verbatim UNC keys and a saturating visible range.**
+  `norm` kept `\\?\UNC\...` whole despite its "no verbatim prefix" rule, so
+  such a root never matched plainly spelled children; it now maps to the
+  plain UNC spelling. `visible_range`'s last-row addition could overflow
+  when the float-to-usize cast saturates (`f32::INFINITY`, zero row height);
+  now saturating. Both pinned.
+- **`transfer.rs` — speed history no longer loops per bucket across a huge
+  gap.** `push` filled one bucket per 2 s of silence; a jump of 10^12 s asked
+  for ~5·10^11 iterations whose bars the last-30 trim discarded. Gaps of at
+  least the whole chart now reset to zero bars directly (identical kept
+  bars). Red was proven by timeout (the pre-fix test hangs; killed at 10 s),
+  not by completion.
+- **`organize/rule.rs` — plain `MoveTo` folders get component validation.**
+  Only emptiness and `..` were checked, so `D:\con` or a folder containing
+  `|` validated and reached the plan. Normal components now go through the
+  same `rename::validate` as template components. Pinned in the existing
+  `rules_are_validated` test, which is ignored off Windows (path semantics),
+  so this pin is unverified on this machine.
+- **`desktop/layout.rs` — nearest-layout areas in u64.** A hand-edited layout
+  key (`3100000000x3100000000@100`) overflowed the i64 area product. Also,
+  an icon-size change now rescales deleted items' `dx`/`dy` offsets with
+  their cells (live slots already were), so a restore lands in its new cell.
+  Both pinned.
+- **`desktop/grid.rs` — spacing sums saturate.** `size.px() + step` overflowed
+  u32 for a stored step near `u32::MAX` (spacing is read from the layout
+  file unchecked). Now `saturating_add`. Pinned.
+- **`desktop/import.rs` — pitch differences in i64.** Points at the i32
+  extremes overflowed on subtraction (probe-example caller only). Pinned with
+  i32::MIN/i32::MAX points.
+- **`desktop/placement.rs` — span sources clamped into the crop.** Each edge
+  rounds independently: a narrow last monitor's left edge can round to the
+  crop's right edge, and the at-least-one-pixel guard then pushed the source
+  one pixel past the picture (reproduced: right edge 4 on a 3 px picture).
+  The source rect is now clamped into the crop. Pinned.
+- **`propcols.rs` — NaN orders after every number.** A directly built
+  `Float(NaN)` compared Equal to everything (`partial_cmp` None), which is
+  not an order. NaN now compares Greater than any number (Equal to NaN), so
+  the comparison is total again. Pinned.
+- **`desktop/registry.rs` — the fake normalizes keys one way.** Writes stored
+  the untrimmed lower-cased key while reads trimmed edge slashes, so a value
+  written slashed could never be read back. One `norm_key` for both sides.
+  Pinned. (Test fake only; no production path uses it.)
+
+### rf-archive
+
+- **S2 Saturating size totals, second wave.** The first pass (A3) saturated
+  five declared-size sums; these sites of the same class were missed: the
+  compress total in `lib.rs`, the edit new-total, the ZIP rewrite kept-bytes
+  and done totals and the 7z/tar rewrite totals in `edit.rs`, the RAR total
+  in `winrar.rs`, and the volume-set length in `volume.rs`. All now go
+  through one `sat_total` helper (or `saturating_add`). The ZIP site is
+  attacker-reachable: two zip64 entries declaring compressed sizes just
+  under the zip crate's own end-offset check panicked the rewrite at
+  `keep_bytes +=` (red: `attempt to add with overflow`); pinned by
+  `declared_compressed_sizes_past_u64_max_do_not_panic_a_rewrite` (a failed
+  rewrite leaves the archive byte-identical) plus a helper unit test.
+- **`volume.rs` — seeks past the end saturate.** `VolumeReader::seek` cast an
+  i128 position to u64 unchecked: `Start(u64::MAX)` then `Current(1)`
+  wrapped to 0 (red). Clamped to `u64::MAX`. Pinned in the existing seek test.
+- **`timeconv.rs` — nonexistent local times keep a time (portable path).**
+  A DOS wall time inside a spring-forward gap made `earliest()` return None
+  and the entry lost its timestamp. The conversion now steps forward to the
+  first real wall time (up to 25 h, covering day-skip zones). Pinned by a
+  test that is real under a DST zone and skips under a fixed one; run green
+  here under `TZ=Europe/Berlin`, and (as a no-op) under the default zone.
+  The Windows branch is unverified (TzSpecificLocalTimeToSystemTime handles
+  gaps itself), as before.
+
+### rf-nearby
+
+- **S3 `proto.rs` — offer paths are bounded before they are collected
+  (Medium).** `safe_parts` collected every component unbounded: one hello
+  frame (under the 64 MiB cap) with a ~60 MB `a/a/a/...` path forced a
+  ~480 MB Vec before any check ran, reachable by any self-signed peer at
+  Trusted/Everyone visibility. Paths over 32 KiB (Windows' long-path
+  ceiling) or 4096 parts are now refused during the walk. Pinned by
+  `an_absurdly_deep_path_is_refused_before_it_is_collected`.
+- **`lib.rs` — advertisements are capped.** `peer_seen` inserted unboundedly
+  and rebuilt/sorted the full peer list per insert, so thousands of fake
+  `_rustyfiles._udp.local.` services grew memory and CPU quadratically. New
+  devices stop at 1024; a known device's refresh always gets through.
+  Pinned by the `peer_admissible` unit test; the wiring is the one
+  `peer_seen` check. (Separate from the first pass's QUIC spawn item below.)
+
+### rustdecoder
+
+- **S4 DNX interlaced first unit read past its half-frame (High).** Field 0's
+  scan table was read using the whole frame's `header_size`, but its unit is
+  only half the frame; a header whose table ends past the unit panicked
+  (`index out of bounds: the len is 640 but the index is 640`) on any profile.
+  The header must now fit in the unit. (The scanner's trigger sizes were
+  below the parser's 640-byte header minimum; equivalent sizes that pass the
+  header check were used.) Red proven by toggling the guard off in a scratch
+  edit, then restored.
+- **S5 DNX row count allocated before validation (High).** Planes were sized
+  from the declared macroblock row count before the height check, and that
+  check only rejected too-few rows: `ns=16291` at width 16384 asked for
+  ~8.5 GB. Both row checks now run before any resize, with an upper bound
+  (`rows <= ceil16(height) * 16 * fields`, which genuine headers satisfy).
+  Pinned post-fix; the pre-fix trigger was **not run** (it would have
+  attempted the allocation, like D1).
+- **S6 FLAC 33-bit side samples.** 32-bit samples plus the side channel's
+  extra bit read 33 bits through a u32-truncating `read`: bit 32 was lost and
+  the sign came from bit 31 (debug assertion panic; wrong samples in
+  release). `signed` now reads wide (u64) and sign-extends from the true
+  width. Pinned directly on the bit reader (2^32 pattern, all-ones, max
+  positive).
+- **FLAC predictors wrap.** Fixed and LPC predictor accumulation overflowed
+  i64 on crafted residuals (Rice values are not bounded by sample depth):
+  panic in debug, wrap in release. Accumulation is now explicitly wrapping —
+  identical to what release builds already did. Pinned with a hand-packed
+  order-4 frame whose residuals walk the predictor past i64::MAX.
+- **H.264 SPS height/crop checked.** `height_mbs` multiplied before the
+  ≤1024 check (wrap to 2 slipped past in release); crop offsets multiplied
+  and summed unchecked. All checked now, same error strings. Pinned with
+  hand-built SPS bitstreams (height 2^31+1 in both frame modes, crop
+  product and crop sum past u32::MAX, plus an ordinary SPS still parsing).
+- **H.264 scaling lists wrap mod 256 explicitly.** `last + delta + 256` in
+  i32 overflowed for a delta of i32::MAX; the result is mod 256 either way,
+  so wrapping preserves the value. Pinned (delta i32::MAX gives next == 7).
+- **HEVC SPS/PPS Exp-Golomb values checked.** Conformance offsets (`* sx/sy`),
+  bit depths (`+8`), POC lsb (`+4`), block sizes (`+3/+2` and their sums),
+  PCM block size (`as u8 + 3`), tile widths/heights (`as u16 + 1`), merge
+  level (`+2`) and transform-skip size (`as u8 + 2`) all added or multiplied
+  before their range checks: debug panics, and wraps to small values that
+  passed the checks in release. All checked now. Pinned with hand-built
+  SPS/PPS bitstreams at each site (plus ordinary SPS/PPS still parsing).
+- **HEVC DPB latency saturates.** `reorder + latency - 1` overflowed u32 for
+  a latency near MAX. Saturated. Pinned.
+- **H.264 DPB marking/POC arithmetic.** `diff_minus1 as i32 + 1` overflowed
+  at i32::MAX; POC cycle sums/products overflowed i32; `2 * long_idx`
+  overflowed u32; `long_idx + 1` overflowed at u32::MAX. The differences now
+  compare in i64, the long index in u64, `MaxLongIdx` uses the equivalent
+  `>=`, and the type-1 POC cycle arithmetic wraps (as release did). All
+  pinned. (`2 * wrap(p)` was also flagged; with the SPS `log2_max_frame_num`
+  cap of 16 the wrapped difference stays within ±65536, so it cannot
+  overflow — verified by reading, left unchanged.)
+- **`decoder.rs` display width saturates.** The aspect-scaled width was
+  computed in u64 then cast to u32 unchecked: a container aspect of
+  (2^24, 1) at width 16384 wrapped the display width to 0. Clamped to
+  u32::MAX. Pinned by a unit test in the same file — but `decoder` is a
+  `#[cfg(windows)]` module, so the test does not exist in Linux builds and
+  is **unverified on this machine**.
+
+### Found, not fixed
+
+- **`organize/plan.rs` case-only renames count as in place.** `norm` folds
+  case, so a template rename that only changes letter case (`Foto.JPG` →
+  `foto.jpg`) compares equal to the source and produces no step. Emitting
+  the step from `plan` alone is not safe: the clash check's `exists(dest)`
+  is true for the source itself on a case-insensitive filesystem, so the
+  file would be numbered to `foto (2).jpg`. A correct fix needs a
+  temp-name step in the plan and executor together (the executor is
+  Windows-only app code), so it stays as found: the file is left alone and
+  reported in place, never renamed wrongly.
+- **7z fallback listing always reports `encrypted: false`.** In
+  `list_7z`'s fallback (used only when rarchive cannot read the archive),
+  entries get `encrypted: false` even when an AES coder is present; the
+  sevenz crate carries no per-file flag, so only a whole-archive guess is
+  possible. Display-only, password detection still works through the other
+  paths, and no fixture here reaches the fallback (rarchive reads the AES
+  archives the writer produces). Left as found.
+- **HEVC `as u8` truncations without overflow** (transform hierarchy depths,
+  PCM diff): values above 255 truncate instead of being refused. Bounded and
+  wrong-value only, no panic; left, as they need a spec-range decision
+  rather than a mechanical check.
+- **ID exhaustion at u32::MAX** (`tags.rs` add, `organize/store.rs` add):
+  with an id of u32::MAX already present, a saturating mint collides instead
+  of inventing an id that cannot exist in the range. Needs a hand-edited
+  file; first defs/rules still resolve. Left as found (the first pass's C4
+  chose the same trade for load).
+- **Restated from the first pass, unchanged:** the rf-nearby QUIC
+  spawn-per-connection item (no per-IP/per-certificate cap on the accept
+  loop; the new peer cap bounds advertisements, not connections), the
+  zipwrite DOS date at 2108, `bits.rs` `se()` at the top of its range, and
+  the `slice.rs` PPS-id alias above 255 (the HEVC parser now refuses PPS id
+  > 63, but the H.264 slice path's 255 cap is as it was). `iso.rs`'s
+  `UNIX_EPOCH - Duration` was re-read: the seconds come from parser-bounded
+  date fields (years ≤ 9999), so the subtraction cannot underflow; clean.
+
+### Behavior changes to disclose
+
+- Offer paths over 32 KiB or 4096 parts are now refused (declined offers),
+  and at most 1024 advertised devices are remembered. Legitimate transfers
+  and LANs are far below both.
+- A `MoveTo` folder with an invalid or device-name component is now a
+  validation error where it previously validated and failed later.
+- Two formats in `format.rs` changed their boundary strings (`10,0 KB` /
+  `100 KB` / `1 h ago` instead of the spills).
+- `shelf.rs` relocate is a no-op when the source is not on the shelf
+  (previously it removed the target).
+- Crafted-stream behavior in FLAC/H.264/HEVC parsers changed from
+  debug-panic/release-wrap to explicit wrapping or clean errors; valid
+  streams decode identically (all pre-existing tests pass unchanged).
+- No file was deleted and nothing was redesigned. The only removals are the
+  replaced buggy lines at each fix site.
+
+### Tests
+
+Baseline (start of this pass, re-run here) and after, on this machine
+(`~/.cargo/bin` rustup stable; `cargo test`, debug profile):
+
+| crate | baseline | after |
+|---|---|---|
+| rf-archive lib | 74 passed, 1 ignored | **77 passed, 1 ignored** |
+| rf-core lib | 408 passed, 57 ignored | **417 passed, 57 ignored** |
+| rf-nearby lib | 13 passed | **15 passed** |
+| rf-nearby loopback | 9 passed | **9 passed** |
+| rustdecoder lib | 51 passed | **66 passed** |
+
+(+3 archive, +9 core, +2 nearby, +15 decoder new tests; several more asserts
+inside existing tests. The `TZ=Europe/Berlin` run of the timeconv test above
+is additional, both runs green.)
+
+Not run / unverified, plainly: `rf-win` and every Windows-only path
+(including the `rule.rs` pin, the `decoder.rs` display test, and all of
+rf-app/rf-shellguard/rf-dialog/rf-mac) — no Windows toolchain here;
+`cargo fmt` and `cargo clippy` are not installed for this toolchain, so
+those gates were not run (the warnings the build does emit are the
+pre-existing ones: an unused `natord` workspace dependency and two
+test-only dead-code items). `rf-player` was not run, as in the first pass.
+The DNX row-count pre-fix allocation and the speed-history pre-fix loop
+were not run to completion (see S5 and the transfer item). Nothing was
+tested on a real network beyond loopback; no emulator was started.
+
+### Files changed (second pass)
+
+`rf-core`: `format.rs`, `navtree.rs`, `propcols.rs`, `rename.rs`, `shelf.rs`,
+`textload.rs`, `transfer.rs`, `organize/rule.rs`, `organize/safety.rs`,
+`desktop/grid.rs`, `desktop/import.rs`, `desktop/layout.rs`,
+`desktop/placement.rs`, `desktop/registry.rs`.
+`rf-archive`: `edit.rs`, `lib.rs`, `timeconv.rs`, `volume.rs`, `winrar.rs`.
+`rf-nearby`: `lib.rs`, `proto.rs`.
+`rustdecoder`: `decoder.rs`, `dnx.rs`, `dpb.rs`, `flac.rs`, `h264.rs`,
+`h264_dpb.rs`, `hevc.rs`.
+Plus this file. No commit, no push, no remote touched.

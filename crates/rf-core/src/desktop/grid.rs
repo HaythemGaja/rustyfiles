@@ -116,8 +116,9 @@ pub fn metrics(size: IconSize, scale_percent: u32) -> GridMetrics {
 pub fn metrics_spaced(size: IconSize, scale_percent: u32, spacing: Option<Spacing>) -> GridMetrics {
     let Some(sp) = spacing else { return metrics(size, scale_percent) };
     let pct = scale_percent.max(50);
-    let across = (size.px() + sp.x.saturating_sub(sp.icon)).max(64);
-    let down = (size.px() + sp.y.saturating_sub(sp.icon)).max(64);
+    // the spacing comes from the layout file unchecked: saturate instead of overflowing u32
+    let across = size.px().saturating_add(sp.x.saturating_sub(sp.icon)).max(64);
+    let down = size.px().saturating_add(sp.y.saturating_sub(sp.icon)).max(64);
     GridMetrics { icon_px: scaled(size.px(), pct), pitch_x: scaled(across, pct), pitch_y: scaled(down, pct) }
 }
 
@@ -218,6 +219,15 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_spacing_from_the_file_does_not_overflow() {
+        // (second pass) spacing is read from the layout file unchecked; icon pixels plus the
+        // stored step overflowed u32 at the top of the range
+        let m = metrics_spaced(IconSize::Medium, 100, Some(Spacing { icon: 0, x: u32::MAX, y: 99 }));
+        assert_eq!(m.pitch_y, scaled(IconSize::Medium.px() + 99, 100));
+        assert_eq!(m.pitch_x, scaled(u32::MAX, 100), "the across pitch saturates at the file's step instead of wrapping");
+    }
 
     #[test]
     fn the_grid_of_a_spacing_keeps_the_room_around_the_icon() {

@@ -26,7 +26,7 @@ use windows::Win32::System::Registry::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
-use super::{Cancelled, CompressCtx, CompressStats, Progress, collect};
+use super::{Cancelled, CompressCtx, CompressStats, Progress, collect, sat_total};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -182,7 +182,7 @@ fn run_rar(
     }
     // Used for the statistics and the progress total; also validates the sources.
     let items = collect(sources, &[dest.to_path_buf()])?;
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total: u64 = sat_total(items.iter().map(|i| i.size));
     let mut ctx = CompressCtx {
         progress,
         cancelled,

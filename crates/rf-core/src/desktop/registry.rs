@@ -43,6 +43,11 @@ fn h(hive: Hive) -> u8 {
     }
 }
 
+/// The one spelling every side agrees on: no edge slashes, lower case (writes and reads alike).
+fn norm_key(key: &str) -> String {
+    key.trim_matches('\\').to_lowercase()
+}
+
 impl MemRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -64,17 +69,17 @@ impl MemRegistry {
     }
     pub fn with_string(mut self, hive: Hive, key: &str, name: &str, v: &str) -> Self {
         self.touch_key(hive, key);
-        self.values.insert((h(hive), key.to_lowercase(), name.to_lowercase()), Val::Str(v.to_string()));
+        self.values.insert((h(hive), norm_key(key), name.to_lowercase()), Val::Str(v.to_string()));
         self
     }
     pub fn with_dword(mut self, hive: Hive, key: &str, name: &str, v: u32) -> Self {
         self.touch_key(hive, key);
-        self.values.insert((h(hive), key.to_lowercase(), name.to_lowercase()), Val::Dword(v));
+        self.values.insert((h(hive), norm_key(key), name.to_lowercase()), Val::Dword(v));
         self
     }
     pub fn with_binary(mut self, hive: Hive, key: &str, name: &str, v: &[u8]) -> Self {
         self.touch_key(hive, key);
-        self.values.insert((h(hive), key.to_lowercase(), name.to_lowercase()), Val::Bin(v.to_vec()));
+        self.values.insert((h(hive), norm_key(key), name.to_lowercase()), Val::Bin(v.to_vec()));
         self
     }
     /// Shorthands for the current user's hive, which is nearly everything here.
@@ -88,7 +93,7 @@ impl MemRegistry {
         self.with_binary(Hive::CurrentUser, key, name, v)
     }
     fn get(&self, hive: Hive, key: &str, name: &str) -> Option<&Val> {
-        self.values.get(&(h(hive), key.trim_matches('\\').to_lowercase(), name.to_lowercase()))
+        self.values.get(&(h(hive), norm_key(key), name.to_lowercase()))
     }
 }
 
@@ -112,7 +117,7 @@ impl RegRead for MemRegistry {
         }
     }
     fn subkeys(&self, hive: Hive, key: &str) -> Vec<String> {
-        let prefix = format!("{}\\", key.trim_matches('\\').to_lowercase());
+        let prefix = format!("{}\\", norm_key(key));
         let mut out = Vec::new();
         for ((hv, lower), original) in &self.keys {
             if *hv != h(hive) {
@@ -149,5 +154,9 @@ mod tests {
         assert_eq!(r.subkeys(cu, "Software"), vec!["A".to_string()]);
         assert_eq!(r.subkeys(cu, r"Software\A"), vec!["B".to_string()]);
         assert!(r.subkeys(cu, r"Nope").is_empty());
+        // (second pass) writes and reads normalise the key the same way: edge slashes included
+        let r2 = MemRegistry::new().cu_string(r"\Software\A\", "v", "x");
+        assert_eq!(r2.string(cu, r"Software\A", "v").as_deref(), Some("x"), "written slashed, read plain");
+        assert_eq!(r2.string(cu, r"\Software\A\", "v").as_deref(), Some("x"), "written slashed, read slashed");
     }
 }

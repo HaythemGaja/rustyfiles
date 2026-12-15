@@ -51,8 +51,9 @@ impl Shelf {
     pub fn relocate(&mut self, from: &Path, to: &Path) {
         let (fk, tk) = (key(from), key(to));
         // relocating onto a path already on the shelf must not duplicate it: the moved
-        // entry takes its place and the older duplicate goes (a case-only rename keeps its slot)
-        if fk != tk {
+        // entry takes its place and the older duplicate goes (a case-only rename keeps its slot);
+        // an item that is not on the shelf relocates nothing and must not drop the target
+        if fk != tk && self.items.iter().any(|i| key(i) == fk) {
             self.items.retain(|i| key(i) != tk);
         }
         for i in &mut self.items {
@@ -81,5 +82,8 @@ mod tests {
         s.add([PathBuf::from(r"C:\x")]);
         s.relocate(Path::new(r"C:\x"), Path::new(r"c:\A.TXT"));
         assert_eq!(s.items(), &[PathBuf::from(r"D:\c"), PathBuf::from(r"c:\A.TXT")]);
+        // (second pass) relocating an item that is not on the shelf changes nothing
+        s.relocate(Path::new(r"C:\not-there"), Path::new(r"D:\c"));
+        assert_eq!(s.items(), &[PathBuf::from(r"D:\c"), PathBuf::from(r"c:\A.TXT")], "an absent source must not drop the target");
     }
 }

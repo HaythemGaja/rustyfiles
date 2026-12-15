@@ -202,9 +202,10 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
         v /= base;
         u += 1;
     }
-    let s = if v >= 100.0 {
+    // the tier is chosen by the rounded value, so 9.996 does not print as "10,00"
+    let s = if v >= 99.95 {
         format!("{v:.0}")
-    } else if v >= 10.0 {
+    } else if v >= 9.995 {
         format!("{v:.1}")
     } else {
         format!("{v:.2}")
@@ -266,7 +267,11 @@ fn datetime_with(ms: i64, style: DateStyle, now: i64, en: bool) -> String {
             let (kind, n) = match secs {
                 s if s < 0 => return local(&dt),
                 s if s < 45 => return relative(Relative::Now, 0, en),
-                s if s < 3600 => (Relative::Minute, ((s + 30) / 60).max(1)),
+                s if s < 3600 => {
+                    let m = ((s + 30) / 60).max(1);
+                    // rounding must not say "60 min ago": the last half minute is an hour
+                    if m >= 60 { (Relative::Hour, 1) } else { (Relative::Minute, m) }
+                }
                 s if s < 86_400 => (Relative::Hour, s / 3600),
                 s if s < 7 * 86_400 => (Relative::Day, s / 86_400),
                 _ => return local(&dt),
@@ -296,6 +301,9 @@ mod tests {
         assert_eq!(size(1536), "1,50 KB");
         assert_eq!(size(10 * 1024 * 1024 + 1), "10,0 MB");
         assert_eq!(size(500 * 1024 * 1024 * 1024), "500 GB");
+        // (second pass) rounding must not spill into the next precision tier ("10,00 KB", "100,0 KB")
+        assert_eq!(size(10236), "10,0 KB");
+        assert_eq!(size(102359), "100 KB");
     }
 
     #[test]
@@ -305,6 +313,9 @@ mod tests {
         assert_eq!(datetime_with(now - 10_000, DateStyle::Relative, now, false), "az önce");
         assert_eq!(datetime_with(now - 5 * 60_000, DateStyle::Relative, now, false), "5 dakika önce");
         assert_eq!(datetime_with(now - 3 * 3_600_000, DateStyle::Relative, now, true), "3 h ago");
+        // (second pass) 59.5 minutes rounds to an hour, not to "60 min ago"
+        assert_eq!(datetime_with(now - 3_570_000, DateStyle::Relative, now, true), "1 h ago");
+        assert_eq!(datetime_with(now - 3_569_000, DateStyle::Relative, now, true), "59 min ago");
         assert_eq!(datetime_with(now - 2 * 86_400_000, DateStyle::Relative, now, false), "2 gün önce");
         assert!(datetime_with(now - 30 * 86_400_000, DateStyle::Relative, now, false).contains('.'));
         assert_eq!(datetime_with(now, DateStyle::Universal, now, false).len(), 16);
