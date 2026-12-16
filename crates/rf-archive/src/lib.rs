@@ -788,16 +788,24 @@ pub(crate) fn canon_dest(dest: &Path) -> PathBuf {
 
 /// Refuses `rel` when an existing component of `dest/rel` is a symlink that leaves
 /// `canon`: [`sanitize`] is lexical, but `create_dir_all` would follow a pre-existing
-/// link out of the destination folder.
-pub(crate) fn ensure_contained(canon: &Path, dest: &Path, rel: &Path) -> Result<()> {
+/// link out of the destination folder. `cache` holds the destination-joined prefixes
+/// already verified not to be links, so a folder of many entries under one tree stats
+/// each real directory once instead of once per entry; a link prefix is never cached,
+/// so a link is re-resolved (and re-refused when it leaves) on every entry under it.
+pub(crate) fn ensure_contained(canon: &Path, dest: &Path, rel: &Path, cache: &mut std::collections::HashSet<PathBuf>) -> Result<()> {
     let mut cur = dest.to_path_buf();
     for comp in rel.components() {
         cur.push(comp.as_os_str());
+        if cache.contains(&cur) {
+            continue;
+        }
         if fs::symlink_metadata(&cur).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
             let resolved = fs::canonicalize(&cur).with_context(|| format!("Bağlantı çözülemedi: {}", cur.display()))?;
             if !resolved.starts_with(canon) {
                 bail!("Güvensiz arşiv girdisi (hedefin dışına giden bağlantı): {}", rel.display());
             }
+        } else {
+            cache.insert(cur.clone());
         }
     }
     Ok(())
@@ -819,6 +827,11 @@ struct Extractor<'a> {
     only: Only,
     /// Canonical destination: no member may be written through a link that leaves it.
     canon: PathBuf,
+    /// Destination-joined prefixes already verified not to be links (see [`ensure_contained`]).
+    ensured: std::collections::HashSet<PathBuf>,
+    /// Folders already created by this extraction (asking the file system again per file costs
+    /// a stat per component per file, as in the parallel writer).
+    made: std::collections::HashSet<PathBuf>,
 }
 
 impl<'a> Extractor<'a> {
@@ -842,6 +855,8 @@ impl<'a> Extractor<'a> {
             read_failed: false,
             only: Only::default(),
             canon: canon_dest(dest),
+            ensured: std::collections::HashSet::new(),
+            made: std::collections::HashSet::new(),
         }
     }
 
@@ -862,14 +877,26 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
+    fn ensure(&mut self, rel: &Path) -> Result<()> {
+        ensure_contained(&self.canon, self.dest, rel, &mut self.ensured)
+    }
+
+    fn make_dir(&mut self, target: &Path) -> Result<()> {
+        if !self.made.contains(target) {
+            fs::create_dir_all(target).with_context(|| format!("Klasör oluşturulamadı: {}", target.display()))?;
+            self.made.insert(target.to_path_buf());
+        }
+        Ok(())
+    }
+
     fn dir(&mut self, rel: &Path, display: &str) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             return Ok(());
         }
-        ensure_contained(&self.canon, self.dest, rel)?;
+        self.ensure(rel)?;
         let target = self.dest.join(rel);
-        fs::create_dir_all(&target).with_context(|| format!("Klasör oluşturulamadı: {}", target.display()))?;
+        self.make_dir(&target)?;
         self.stats.dirs += 1;
         self.emit(display, false);
         Ok(())
@@ -882,13 +909,17 @@ impl<'a> Extractor<'a> {
             io::copy(r, &mut io::sink()).with_context(|| format!("Arşiv girdisi okunamadı: {display}"))?;
             return Ok(());
         }
-        ensure_contained(&self.canon, self.dest, rel)?;
+        self.ensure(rel)?;
         let wanted = self.dest.join(rel);
         if let Some(parent) = wanted.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Klasör oluşturulamadı: {}", parent.display()))?;
+            // copy the parent out first: make_dir borrows self mutably
+            let parent = parent.to_path_buf();
+            self.make_dir(&parent)?;
         }
-        // Never overwrite: pick a free name; create_new closes the race window.
-        let mut target = unique_path(&wanted, true);
+        // Never overwrite. The plain name is tried first (as in the parallel writer), so the
+        // usual no-clash file costs no extra stat and no path copy; only a clash looks for a
+        // free name, and create_new closes the race window either way.
+        let mut target = wanted.clone();
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
@@ -1160,7 +1191,6 @@ fn extract_tar(
     let total = source_len(archive)?;
     let counter = Rc::new(Cell::new(0u64));
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
-    let canon = canon_dest(dest);
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads());
@@ -1190,7 +1220,7 @@ fn extract_tar(
                         return Err(anyhow::Error::new(err).context(format!("Arşiv girdisi okunamadı: {name}")));
                     }
                     ex.emit(&name, false);
-                    ensure_contained(&canon, dest, &rel)?;
+                    ex.ensure(&rel)?;
                     pw.submit(dest.join(&rel), data, mt)?;
                 } else {
                     ex.file(&rel, &name, &mut e, mt)?;
@@ -1889,6 +1919,10 @@ mod tests {
         {
             let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
             let o = zip::write::SimpleFileOptions::default();
+            // a plain entry first, so the directory cache is warm when the link is reached:
+            // a cached real directory must not make the check trust the link next to it
+            zw.start_file("sub/ok.txt", o).unwrap();
+            zw.write_all(b"fine").unwrap();
             zw.start_file("link/evil.txt", o).unwrap();
             zw.write_all(b"payload").unwrap();
             zw.finish().unwrap();
@@ -1896,6 +1930,27 @@ mod tests {
         let r = extract(&arch, &dest, &mut |_| {}, &|| false);
         assert!(r.is_err(), "extraction through the symlink must be refused");
         assert!(!outside.join("evil.txt").exists(), "nothing may be written outside dest");
+        let _ = fs::remove_dir_all(&out);
+
+        // a link that stays inside the destination is not cached and is re-checked per entry:
+        // both files under it still land where the link points
+        let out = tmp("symlinkinside");
+        let dest = out.join("dest");
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        std::os::unix::fs::symlink(dest.join("sub"), dest.join("link")).unwrap();
+        let arch = out.join("b.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for n in ["link/a.txt", "link/b.txt"] {
+                zw.start_file(n, o).unwrap();
+                zw.write_all(n.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        extract(&arch, &dest, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("sub/a.txt")).unwrap(), b"link/a.txt");
+        assert_eq!(fs::read(dest.join("sub/b.txt")).unwrap(), b"link/b.txt");
         let _ = fs::remove_dir_all(&out);
     }
 

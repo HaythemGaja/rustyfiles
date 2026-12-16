@@ -119,10 +119,16 @@ impl Filter {
         // emptied the list until Enter)
         // ("ext:pdf" words ask for the extension, the words beside them for the name: see `namefilter`)
         if !self.query.is_empty() {
-            let by_ext = crate::namefilter::has_ext_word(&self.query).then(|| crate::namefilter::parse(&self.query));
-            let text = by_ext.as_ref().map_or(self.query.as_str(), |f| f.name.as_str());
-            let found = |name: &str| text.is_empty() || if text.contains(['*', '?']) { matches_patterns(text, name) } else { contains_ignore_case(name, text) };
-            if by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)) {
+            // `accepts` runs once per entry of a folder that may hold 100 000 files, so nothing here may
+            // parse the query again per entry: the parsed form is kept for the query text it was made from
+            // (the same thread-local shape `shared_ext` uses for extensions).
+            let found_by = |text: &str| name_matches(text, &e.name) || e.label.as_deref().is_some_and(|l| name_matches(text, l));
+            if crate::namefilter::has_ext_word(&self.query) {
+                let ok = parsed_query(&self.query, |f| f.ext_ok(&e.name) && found_by(&f.name));
+                if !ok {
+                    return false;
+                }
+            } else if !found_by(&self.query) {
                 return false;
             }
         }
@@ -130,11 +136,96 @@ impl Filter {
     }
 }
 
+/// Does `text` find `name`: a `*`/`?` in `text` makes it a pattern, otherwise a folded substring.
+/// An empty `text` finds everything.
+fn name_matches(text: &str, name: &str) -> bool {
+    text.is_empty() || if text.contains(['*', '?']) { matches_patterns(text, name) } else { contains_ignore_case(name, text) }
+}
+
+/// The parsed form of a filter query that holds an `ext:` word, kept for the text it was made from:
+/// `Filter::accepts` asks per entry, and a 100 000-file folder must not re-parse (and re-allocate) the
+/// same short query 100 000 times per keystroke.
+fn parsed_query<R>(text: &str, f: impl FnOnce(&crate::namefilter::NameFilter) -> R) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static PARSED: RefCell<Option<(String, crate::namefilter::NameFilter)>> = const { RefCell::new(None) };
+    }
+    PARSED.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.as_ref().is_some_and(|(q, _)| q == text) {
+            *c = Some((text.to_string(), crate::namefilter::parse(text)));
+        }
+        f(&c.as_ref().unwrap().1)
+    })
+}
+
 /// Does `name` match one of the patterns of `spec` ("*.txt;*.md", "*.*", "rapor-??.pdf")?
-/// Case-insensitive, like Windows.
+/// Case-insensitive, like Windows. Allocation-free: it runs once per entry of a folder, and a folder
+/// may hold 100 000 entries (the dialog filter is re-run on every refresh).
 pub fn matches_patterns(spec: &str, name: &str) -> bool {
+    // the common case (file names and dialog patterns are short) folds the name into a stack buffer
+    // and reuses the folded patterns of `spec`, so a 100 000-entry folder allocates nothing per
+    // entry; a name too long for the buffer takes the allocating path
+    let mut name_buf = ['\0'; 512];
+    let Some(nlen) = fold_stack(name, &mut name_buf) else { return matches_patterns_alloc(spec, name) };
+    let fname = &name_buf[..nlen];
+    cached_patterns(spec, |segs| segs.iter().any(|p| p.as_slice() == ['*'] || p.as_slice() == ['*', '.', '*'] || glob(p, fname)))
+}
+
+/// The folded pattern segments of `spec`, kept for the spec text they were made from: this runs
+/// once per entry with the same spec (a dialog's filter list), and re-folding it per entry was
+/// most of the cost (segments that fold to nothing are dropped, as before; `*` and `*.*` are the
+/// folded segment spellings, since folding maps neither `*` nor `.`).
+fn cached_patterns<R>(spec: &str, f: impl FnOnce(&Vec<Vec<char>>) -> R) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static SEGS: RefCell<Option<(String, Vec<Vec<char>>)>> = const { RefCell::new(None) };
+    }
+    SEGS.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.as_ref().is_some_and(|(q, _)| q == spec) {
+            let segs = spec.split(';').map(|p| fold_case(p.trim()).chars().collect::<Vec<char>>()).filter(|p| !p.is_empty()).collect();
+            *c = Some((spec.to_string(), segs));
+        }
+        f(&c.as_ref().unwrap().1)
+    })
+}
+
+/// The folded `needle`, kept for the needle text it was made from (see [`cached_patterns`]).
+fn cached_folded<R>(needle: &str, f: impl FnOnce(&[char]) -> R) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static FOLDED: RefCell<Option<(String, Vec<char>)>> = const { RefCell::new(None) };
+    }
+    FOLDED.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.as_ref().is_some_and(|(q, _)| q == needle) {
+            *c = Some((needle.to_string(), fold_case(needle).chars().collect()));
+        }
+        f(&c.as_ref().unwrap().1)
+    })
+}
+
+/// The allocating form of [`matches_patterns`], kept for inputs too long for the stack buffers.
+fn matches_patterns_alloc(spec: &str, name: &str) -> bool {
     let name: Vec<char> = fold_case(name).chars().collect();
     spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).any(|p| p == "*" || p == "*.*" || glob(&p.chars().collect::<Vec<_>>(), &name))
+}
+
+/// Folds `s` into `buf` (the same per-char rule as `fold_case`); the count, or `None` when it
+/// does not fit.
+fn fold_stack(s: &str, buf: &mut [char]) -> Option<usize> {
+    let mut n = 0;
+    for c in s.chars() {
+        for l in c.to_lowercase() {
+            if l == '\u{307}' {
+                continue;
+            }
+            *buf.get_mut(n)? = if l == 'ı' { 'i' } else { l };
+            n += 1;
+        }
+    }
+    Some(n)
 }
 
 /// '*' any run, '?' one character.
@@ -168,10 +259,17 @@ pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     }
     if needle.is_ascii() && haystack.is_ascii() {
         let n = needle.as_bytes();
-        haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-    } else {
-        fold_case(haystack).contains(&fold_case(needle))
+        return haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
+    // the haystack folds into a stack buffer and the needle is the kept folded form (see
+    // `cached_patterns`), so filtering a large folder per keystroke allocates nothing; a haystack
+    // too long for the buffer keeps the allocating search below
+    let mut hbuf = ['\0'; 512];
+    if let Some(hl) = fold_stack(haystack, &mut hbuf) {
+        let h = &hbuf[..hl];
+        return cached_folded(needle, |n| n.is_empty() || (n.len() <= h.len() && h.windows(n.len()).any(|w| w == n)));
+    }
+    fold_case(haystack).contains(&fold_case(needle))
 }
 
 /// Lenient case folding for matching typed text against names: lowercase, drop the combining
@@ -198,6 +296,88 @@ mod fold_tests {
         assert!(!contains_ignore_case("Şeker.txt", "sek"));
         // (EMBER fix) an empty needle matches everywhere and must not panic in the ASCII path
         assert!(contains_ignore_case("abc", "") && contains_ignore_case("", ""));
+    }
+
+    // The allocation-free matchers must answer exactly as the allocating ones did. The oracles below
+    // are those ones, rebuilt on `fold_case` (which pass 4 did not touch).
+    fn ref_glob(p: &[char], s: &[char]) -> bool {
+        let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+        while si < s.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+                pi += 1;
+                si += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = si;
+                pi += 1;
+            } else if let Some(st) = star {
+                pi = st + 1;
+                mark += 1;
+                si = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn ref_matches(spec: &str, name: &str) -> bool {
+        let name: Vec<char> = fold_case(name).chars().collect();
+        spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).any(|p| p == "*" || p == "*.*" || ref_glob(&p.chars().collect::<Vec<_>>(), &name))
+    }
+
+    #[test]
+    fn stream_matching_answers_as_the_allocating_one_did() {
+        let names = ["", "a", "Rapor.PDF", "İşlem raporu.txt", "ılık IMG_001.jpg", "Şeker.txt", "*star*.txt", "a*b", "file10", "x", "İ", "ı", "ﬀoo", "Ǆeněk", "..", ".hidden", "a.b.c", "aaab", "ba", "????", "İstanbul 34"];
+        let needles = ["", "a", "RAP", "işlem", "ilik", "ımg", "şek", "sek", "*", "?", "i̇", "İ", "ı", "ff", "ǆ", "..", "a*b", "aaa", "b", "zz", "\u{307}", "i\u{307}"];
+        for h in names {
+            for n in needles {
+                assert_eq!(contains_ignore_case(h, n), fold_case(h).contains(&fold_case(n)), "contains {h:?} {n:?}");
+            }
+        }
+        let specs = ["*", "*.*", "*.txt", "*.TXT;*.md", "rapor-??.pdf", "*a*b*", "**", "a**b", "*aa*b", "?.txt", "", ";", " ; *.pdf ; ", "\u{307}", "*İ*", "ı*", "????", "*file1?", "a*b*c"];
+        for s in specs {
+            for h in names {
+                assert_eq!(matches_patterns(s, h), ref_matches(s, h), "patterns {s:?} {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn folded_chars_are_fold_case_for_every_char() {
+        let mut buf = ['\0'; 8];
+        for u in 0..0x11_0000u32 {
+            let Some(c) = char::from_u32(u) else { continue };
+            let s: String = c.to_string();
+            let n = fold_stack(&s, &mut buf).expect("one char folds into 8");
+            assert_eq!(&buf[..n], &fold_case(&s).chars().collect::<Vec<_>>(), "U+{u:04X}");
+        }
+    }
+
+    #[test]
+    fn cached_patterns_and_needles_answer_for_their_own_text_only() {
+        // the kept folded forms are keyed by their text; alternating texts must never cross-answer
+        for _ in 0..3 {
+            assert!(matches_patterns("*.pdf", "a.PDF") && !matches_patterns("*.pdf", "a.txt"));
+            assert!(matches_patterns("*.txt", "a.txt") && !matches_patterns("*.txt", "a.PDF"));
+            assert!(contains_ignore_case("Şeker.txt", "şek") && !contains_ignore_case("Şeker.txt", "tuz"));
+            assert!(contains_ignore_case("Tuzlu.txt", "tuz"));
+        }
+    }
+
+    #[test]
+    fn overlong_texts_still_match_through_the_allocating_path() {
+        // beyond the stack buffers the answer must stay the same, just allocated
+        let long_name = format!("{}şeker{}", "a".repeat(600), "b".repeat(600));
+        assert!(contains_ignore_case(&long_name, "ŞEKER"));
+        assert!(matches_patterns("*.pdf;*şeker*", &long_name));
+        assert!(!matches_patterns("*.pdf", &long_name));
+        let long_pat = format!("{}*.txt", "x".repeat(600));
+        let long_txt = format!("{}.txt", "x".repeat(600));
+        assert!(matches_patterns(&long_pat, &long_txt));
     }
 }
 
@@ -253,6 +433,19 @@ mod tests {
         assert!(f.accepts(&txt) && !f.accepts(&pdf));
         let f = Filter { query: "rapor ext:txt".into(), ..Default::default() };
         assert!(!f.accepts(&txt) && !f.accepts(&pdf));
+    }
+
+    #[test]
+    fn an_ext_query_answers_for_its_own_text_only() {
+        // the parsed query is cached per text; alternating queries on one thread must never cross-answer
+        let pdf = Entry::new("Rapor.PDF", EntryKind::File, 0, 0, 0, 0);
+        let txt = Entry::new("notes.txt", EntryKind::File, 0, 0, 0, 0);
+        let want_pdf = Filter { query: "ext:pdf".into(), show_hidden: true, ..Default::default() };
+        let want_txt = Filter { query: "ext:txt".into(), show_hidden: true, ..Default::default() };
+        for _ in 0..3 {
+            assert!(want_pdf.accepts(&pdf) && !want_pdf.accepts(&txt));
+            assert!(want_txt.accepts(&txt) && !want_txt.accepts(&pdf));
+        }
     }
 }
 

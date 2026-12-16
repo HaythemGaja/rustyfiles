@@ -147,6 +147,36 @@ fn an_offer_is_asked_and_the_files_arrive_whole() {
 }
 
 #[test]
+fn many_small_files_arrive_whole() {
+    // the receive loop walks one stream per file; a few hundred tiny files pin that loop
+    // (pass 4 hoisted the per-file sizes rebuild out of it)
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let top = src.path().join("many");
+    std::fs::create_dir_all(&top).unwrap();
+    for i in 0..400u32 {
+        std::fs::write(top.join(format!("f{i:03}.txt")), format!("content {i}").into_bytes()).unwrap();
+    }
+    let t = a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked") };
+    assert_eq!(offer.file_count, 400);
+    let dest = tempfile::tempdir().unwrap();
+    b.nearby.accept(offer.id, dest.path().to_string_lossy().into());
+    let Ev::Finished(bt, br) = next(&b.events) else { panic!("B did not finish") };
+    assert_eq!(bt, offer.transfer);
+    assert!(br.ok, "{br:?}");
+    let Ev::Finished(at, ar) = next(&a.events) else { panic!("A did not finish") };
+    assert_eq!(at, t);
+    assert!(ar.ok, "{ar:?}");
+    for i in [0u32, 1, 199, 399] {
+        assert_eq!(std::fs::read(dest.path().join(format!("many/f{i:03}.txt"))).unwrap(), format!("content {i}").into_bytes());
+    }
+    assert_eq!(std::fs::read_dir(dest.path().join("many")).unwrap().count(), 400);
+}
+
+#[test]
 fn a_declined_offer_sends_nothing() {
     let a = device("A", true);
     let b = device("B", true);

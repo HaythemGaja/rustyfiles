@@ -3,6 +3,7 @@
 //! reports progress and relays cancellation.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,10 @@ struct Shared<'a> {
     current: Mutex<String>,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
+    /// Destination-joined prefixes already verified not to be links, and folders already
+    /// created by this extraction (see `ensure_contained` in `lib.rs`).
+    ensured: Mutex<HashSet<PathBuf>>,
+    made: Mutex<HashSet<PathBuf>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -193,21 +198,35 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
-        ensure_contained(&self.sh.canon, self.sh.dest, &rel).map_err(|x| self.fail(x))?;
+        {
+            let mut ensured = self.sh.ensured.lock().unwrap();
+            ensure_contained(&self.sh.canon, self.sh.dest, &rel, &mut ensured).map_err(|x| self.fail(x))?;
+        }
         let wanted = self.sh.dest.join(&rel);
+        // each folder is created once for the whole extraction, not re-asked of the file
+        // system per member (the parallel tar writer keeps the same set)
+        let make = |dir: &Path| -> io::Result<()> {
+            // scoped so the guard is gone before the insert re-locks
+            let seen = self.sh.made.lock().unwrap().contains(dir);
+            if !seen {
+                std::fs::create_dir_all(dir)
+                    .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", dir.display()))))?;
+                self.sh.made.lock().unwrap().insert(dir.to_path_buf());
+            }
+            Ok(())
+        };
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", wanted.display()))))?;
+            make(&wanted)?;
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
         if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", parent.display()))))?;
+            make(parent)?;
         }
-        // Never overwrite: pick a free name; create_new closes the race window (other
-        // threads may be creating files in the same folder).
-        let mut target = super::unique_path(&wanted, true);
+        // Never overwrite. The plain name is tried first, so the usual no-clash file costs no
+        // extra stat; only a clash looks for a free name, and create_new closes the race window
+        // (other threads may be creating files in the same folder).
+        let mut target = wanted.clone();
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
@@ -304,6 +323,8 @@ pub(crate) fn extract(
         stats: Mutex::new(ExtractStats::default()),
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
+        ensured: Mutex::new(HashSet::new()),
+        made: Mutex::new(HashSet::new()),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

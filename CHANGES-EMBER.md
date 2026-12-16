@@ -715,3 +715,211 @@ anything on a real network beyond loopback. No emulator was started.
 `README.md`: the two Windows language claims. Plus this file. No other file
 was changed, nothing was deleted, and no layout or content was redesigned.
 No commit, no push, no remote touched.
+
+---
+
+## Ember fourth pass (performance + accessibility) — 2026-12-15
+
+Scope, at the owner's order: performance on large directories and transfers,
+and accessibility of the UI. Only measurable waste or user-hittable defects,
+evidence first. The three sections above were read and not redone. Baseline
+at the start of this pass (Linux, in-tree, re-run here): `rf-archive` 77
+passed / 1 ignored, `rf-core` 417 passed / 57 ignored, `rf-nearby` lib 17
+passed, loopback 9 passed, `rustdecoder` lib 66 passed (the third pass's end
+state). One machine note: `/tmp` (tmpfs) refused writes with `Disk quota
+exceeded` during this pass, so test runs used `TMPDIR` inside the tree's
+`target/`; the tree was left without `target/` again (see below).
+
+Evidence method: a throwaway release-build probe crate (path dependencies on
+`rf-core`/`rf-archive`/`rf-nearby`, sources under `target/probe*`, removed
+after the runs) measured the same workloads before and after on this machine.
+This machine is shared with the other Ember lanes, so absolute numbers are
+indicative; every claim below is a same-machine before/after pair. A first
+allocation-free streaming implementation of the matcher was measured slower
+than the allocating original and was replaced before landing (the stack-buffer
+form below); totals quoted are the original code against the landed code.
+
+### rf-core — filtering a large folder allocated per entry
+
+`Filter::accepts` runs once per entry every time the visible list is rebuilt
+(`folder_view.rs` in the app), and three things inside it scaled with the
+folder size instead of the typed text:
+
+- **P1. The patterns path re-folded everything per entry.** With dialog
+  patterns set (`*.txt;*.md;…`), `matches_patterns` built a folded `String`
+  and a `Vec<char>` for the entry name, then a folded `String` and `Vec<char>`
+  for *each pattern*, for every file: about ten allocations per entry.
+  Probe (100 000 entries, release): **96.0 ms** per full filter pass against
+  0.7 ms for an empty filter.
+- **P2. A non-ASCII query folded both sides per entry.** `contains_ignore_case`
+  allocated a folded copy of the name and of the needle on every call
+  (a Turkish query on a folder of Turkish names is the common case for this
+  app's first audience). Probe: **43.1 ms** (direct matcher 41.0 ms).
+- **P3. An `ext:` query re-parsed per entry.** `accepts` called `parse(query)`
+  — allocating its extension list and joined name text — once per entry
+  whenever the query held an `ext:` word. Probe: **39.7 ms**.
+
+Fixed in `entry.rs`, with no API change and no change to any answer:
+
+- Folded names now fold into a 512-char stack buffer (`fold_stack`, the same
+  per-char rule as `fold_case`); a name too long for the buffer takes the old
+  allocating path unchanged (`matches_patterns_alloc` / the `fold_case`
+  fallback in `contains_ignore_case`), which stays as the exact old code.
+- The folded pattern segments of a spec, the folded needle, and the parsed
+  `ext:` query are each kept in a one-entry thread-local keyed by their exact
+  input text (the shape `shared_ext` already uses for extensions in this same
+  file), so the per-entry work no longer re-folds or re-parses the same short
+  texts for every file in the folder.
+- The ASCII substring path keeps its std slice compare: a hand-rolled
+  first-byte scan measured slower (51 ms against 25 ms in the probe) and was
+  dropped.
+
+Probe after (100 000 entries, release, best of 5): empty filter 0.7 ms;
+ASCII query 20–25 ms (unchanged path, within run noise); non-ASCII query
+**43.1 → 35.0 ms**; `ext:` query **39.7 → 24.4 ms**; glob query
+**67.2 → 35.6 ms**; dialog patterns **96.0 → 43.0 ms**; direct Turkish matcher
+**41.0 → 30.8 ms**. Accepted counts identical in every scenario.
+
+Pinned by 5 new tests in `entry.rs`: an oracle reimplementation of the old
+allocating matchers (rebuilt on the untouched `fold_case`) compared over a
+21-name × 22-needle and 19-spec corpus including Turkish, `İ`, ligature and
+mid-expansion names; a sweep proving `fold_stack` equals `fold_case` for every
+Unicode char; overlong (>buffer) name/pattern/needle cases through the
+allocating fallback; alternating-query/spec/needle tests proving the kept
+forms answer only for their own text; the existing filter tests unchanged.
+
+### rf-nearby — receiving N files rebuilt the size lists N times
+
+**P4.** The receive loop picked up one stream per file, and inside that loop
+rebuilt `sizes` and `is_file` — full `Vec`s over every item in the offer —
+for every file: N files cost N passes over the item list plus N allocations
+of it, on the accepting thread, before each task even started (a 64 MiB-frame
+offer of 20 000 tiny files rebuilt 400M `u64` copies). The lists are now built
+once before the loop and shared as `Arc`s. Probe (real loopback transfer of
+one folder of tiny files, release, same machine): 8 000 files **6.40 s →
+4.45 s**; 20 000 files **17.2 s → 13.4 s**; received counts identical. The
+remaining per-file cost (a stream, two threads, open/hash/write per file at
+4-way sender parallelism) is the design's floor for many small files and was
+left alone. Pinned by a new loopback test transferring a 400-file folder and
+checking the received tree; exact timing is not asserted (machine-dependent).
+
+### rf-archive — extraction re-stat'd and re-created per file
+
+**P5.** The serial extractor (`Extractor::file`/`dir`, used by zip/7z and by
+large tar members) and the rarchive sink (`own.rs`) did, per file: a
+`symlink_metadata` per path component in `ensure_contained`, a
+`create_dir_all(parent)` walk, and a `unique_path` stat (plus a path copy)
+before `create_new`. The parallel tar writer already avoided two of these
+(it tries the plain name first and caches created folders); the serial paths
+now do the same:
+
+- `ensure_contained` takes a cache of destination-joined prefixes already
+  verified not to be links; each real directory is statted once per
+  extraction instead of once per entry. A **link prefix is never cached**, so
+  a link is re-resolved and re-refused (or re-allowed, when it stays inside)
+  on every entry under it — the first pass's static guarantee is unchanged.
+  (The check-then-write race against a local attacker swapping a directory
+  mid-extraction is the same one the first pass recorded; caching real
+  directories does not widen it beyond that class.)
+- Folders created by the extraction are remembered (Extractor field, and a
+  `Mutex<HashSet>` in the `own.rs` shared state), so `create_dir_all` runs
+  once per folder, as in `parwrite`.
+- File creation tries the plain name with `create_new` first and only looks
+  for a free `(2)` name on a clash (same numbering, same A9 guard), as
+  `parwrite::write_new` already did.
+
+Probe (20 000 small files, release): nested tree (depth 4)
+**≈650 ms → ≈340 ms**; flat folder ≈870 ms → ≈680–1020 ms (noisy). The
+extended symlink test now also covers: a plain entry first (warm cache) then
+an escaping link still refused, and two files under a link that stays inside
+the destination both landing correctly. All 77 archive tests pass unchanged
+in count.
+
+### Accessibility — scanned, nothing cleared the bar for a change here
+
+No accessibility defect in testable code was found, and no code was changed
+for this theme. What was checked, concretely:
+
+- **Windows screen-reader support is absent at the framework level, not at
+  call sites.** The pinned GPUI fork (rev `4ebb89d`, checked in the cargo git
+  checkout on this machine) contains no accessibility tree (no accesskit or
+  equivalent in `crates/gpui/src`), and the app itself exposes no UIA
+  provider (`Win32_UI_Accessibility` is used only for WinEvent hooks and for
+  reading OS toggles). Giving Narrator/JAWS anything to read needs framework
+  work upstream of this repo, not a small fix here. Found, not fixed.
+- **Keyboard access is systematic where the framework allows it.** The folder
+  list and sidebar tree are single focus containers with full key handling
+  (`navtree`'s pure keyboard logic — arrows, Home/End, Right/Left
+  open/close-to-parent, `+`/`−`, Enter — is tested in `rf-core` and was
+  re-read this pass; no defect found). Dock buttons go through helpers that
+  take a focus handle plus a tooltip, and every button-level `track_focus`
+  site sampled pairs it with a `focus_visible` ring (14 rings against 42
+  `track_focus`, the rest being view containers whose focus indicator is the
+  drawn cursor/selection row). The app also follows Windows' own animation
+  and scrollbar settings (`rf-win` `sysparams.rs`/`scrollbars.rs`, read).
+- **macOS sets no `accessibilityLabel` anywhere** (verified by grep over
+  `macos/Sources`): icon-only controls rely on `toolTip` alone (e.g. the
+  password field's eye button in `PasswordField.swift` sets only `toolTip`).
+  Whether VoiceOver announces those via the tooltip fallback could not be
+  checked here (no Mac, no Swift toolchain), and editing Swift blind would
+  risk an unbuildable tree; a Mac pass should set `accessibilityLabel` on the
+  icon-only buttons and verify with VoiceOver. Found, not fixed.
+
+### Found, not fixed (performance)
+
+- **Organize rules fold per file.** `rule.rs` `StartsWith`/`EndsWith` fold the
+  file name (and the rule text) into fresh `String`s for every file in an
+  organize run. It is a one-off batch path (not per-keystroke UI work), the
+  amounts are two small allocations per file, and hoisting the rule text
+  wants plan-level precomputation in the Windows-only executor; left, with
+  the mechanism named here.
+- **ASCII substring search** keeps the std `windows().eq_ignore_ascii_case`
+  scan (25 ms per 100 000-entry filter pass in the probe); the hand-rolled
+  first-byte scan tried this pass measured slower and was reverted. A faster
+  form would want a memchr-class primitive, which `rf-core` does not depend
+  on; not added for this.
+
+### Tests (exact)
+
+Baseline (start of this pass) → after, this machine, `cargo test` debug:
+
+| crate | baseline | after |
+|---|---|---|
+| rf-archive lib | 77 passed, 1 ignored | 77 passed, 1 ignored |
+| rf-core lib | 417 passed, 57 ignored | **422 passed, 57 ignored** |
+| rf-nearby lib | 17 passed | 17 passed |
+| rf-nearby loopback | 9 passed | **10 passed** |
+| rustdecoder lib | 66 passed | 66 passed |
+
+New tests: 5 functions in `rf-core` (`stream_matching_answers_as_the_allocating_one_did`,
+`folded_chars_are_fold_case_for_every_char`,
+`overlong_texts_still_match_through_the_allocating_path`,
+`cached_patterns_and_needles_answer_for_their_own_text_only`,
+`an_ext_query_answers_for_its_own_text_only`), 1 extended test in `rf-archive`
+(the symlink test gained the warm-cache and inside-link cases), 1 new loopback
+test in `rf-nearby` (`many_small_files_arrive_whole`). No test was weakened or
+removed. The only build warnings are the pre-existing ones (unused `natord`
+workspace dependency; a test-only dead field in `rf-nearby`). Not run:
+`cargo test --workspace` (Windows-only members on Linux, as in earlier
+passes), `cargo fmt`/`clippy` (not installed for this toolchain), anything on
+Windows/macOS or a real network beyond loopback. No emulator was started.
+
+### Behavior changes to disclose
+
+None user-visible. Filtering answers, rename numbering on extraction clashes,
+and link refusal/allowance are identical (pinned above); the only changes are
+where the work is done. No file was deleted and nothing was redesigned; the
+only removals are the replaced per-entry/per-file work itself. The probe
+crate and its build/data folders (under `target/`) were removed, and the
+tree's `target/` build folder was removed after the runs, as in the first
+pass. `Cargo.lock` was not modified by these runs (checked by timestamp).
+
+### Files changed (fourth pass)
+
+`rf-core`: `src/entry.rs` (P1–P3, 5 tests).
+`rf-archive`: `src/lib.rs` (containment cache, created-folder set, create-first
+in `Extractor`; extended symlink test), `src/own.rs` (same two caches and
+create-first in the rarchive sink).
+`rf-nearby`: `src/transfer.rs` (sizes built once), `tests/loopback.rs`
+(many-files test).
+Plus this file. No commit, no push, no remote touched.

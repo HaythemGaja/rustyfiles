@@ -393,13 +393,15 @@ async fn receive(
     // exactly one stream per file item: a second stream for the same index (or one for a
     // folder/link item) raced the writer on one staging file and could pass the hash check
     let streamed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<usize>::new()));
+    // built once for the whole transfer: rebuilding them per file made receiving N files cost N
+    // full passes over the item list (and N allocations of it) before each stream even started
+    let sizes = Arc::new(items.iter().map(|i| i.size).collect::<Vec<u64>>());
+    let is_file = Arc::new(items.iter().map(|i| i.is_file()).collect::<Vec<bool>>());
     let mut tasks = Vec::new();
     for _ in 0..files {
         // bounded waits: a peer that accepts and then stalls must not hold the transfer forever
         let mut stream = tokio::time::timeout(Duration::from_secs(120), conn.accept_uni()).await.map_err(|_| anyhow!("the files did not arrive"))??;
-        let (stages, done, streamed) = (stages.clone(), done.clone(), streamed.clone());
-        let sizes: Vec<u64> = items.iter().map(|i| i.size).collect();
-        let is_file: Vec<bool> = items.iter().map(|i| i.is_file()).collect();
+        let (stages, done, streamed, sizes, is_file) = (stages.clone(), done.clone(), streamed.clone(), sizes.clone(), is_file.clone());
         tasks.push(tokio::spawn(async move {
             let header: FileHeader = tokio::time::timeout(Duration::from_secs(120), proto::read_frame(&mut stream)).await.map_err(|_| anyhow!("a file header did not arrive"))??;
             let index = header.index as usize;
